@@ -47,3 +47,14 @@ Point a harness at `http://127.0.0.1:4000/v1` (any API key) and pick a model fro
 .\.venv\Scripts\python -m pytest -q
 .\.venv\Scripts\python -m mypy
 ```
+
+## Runtime eval (real hardware)
+
+With `up` running:
+
+```powershell
+.\.venv\Scripts\python -m evals.runtime                       # conversations, verification checks, long generations
+.\.venv\Scripts\python -m evals.runtime --only-long --long-runs 20   # just decode speed and the MTP garbage check
+```
+
+Reports go to `evals/reports/`; findings are written up in `docs/research/`.

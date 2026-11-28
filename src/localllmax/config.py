@@ -28,9 +28,15 @@ QWEN_NON_THINKING_SAMPLING: dict[str, float | int] = {
 # Thinking levels and their reasoning budgets in tokens. A budget of 0 turns thinking off.
 DEFAULT_THINKING_LEVELS: dict[str, int] = {"off": 0, "low": 1024, "medium": 4096, "high": 12288}
 DEFAULT_THINKING_LEVEL = "medium"
-# The nudge Qwen documents for ending thinking early.
+# The nudge Qwen documents for ending thinking early, reshaped so the next turn stays cached
+# (runtime eval, 2026-11-28). The engine tokenizes this message on its own, while the next
+# turn re-tokenizes the whole re-rendered history, so its edges must tokenize the same both
+# ways: a leading space (Qwen's "\n\n" merges with a newline or space the reasoning was cut
+# off at) and no trailing newline (the engine appends "\n</think>" itself, and the template
+# re-renders the trimmed reasoning followed by "\n</think>"). Either mismatch makes the next
+# turn reprocess the whole previous answer.
 DEFAULT_BUDGET_MESSAGE = (
-    "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+    " Considering the limited time by the user, I have to give the solution based on the thinking directly now."
 )
 
 
@@ -182,7 +188,8 @@ def _resolve(path: str, base_dir: Path) -> Path:
 def _parse_thinking(raw: dict[str, Any]) -> ThinkingSettings:
     return ThinkingSettings(
         levels={**DEFAULT_THINKING_LEVELS, **raw.get("levels", {})},
-        budget_message=raw.get("budget_message", DEFAULT_BUDGET_MESSAGE),
+        # Trailing whitespace would break cache reuse on the next turn (see DEFAULT_BUDGET_MESSAGE).
+        budget_message=raw.get("budget_message", DEFAULT_BUDGET_MESSAGE).rstrip(),
         loop_detector=LoopDetectorSettings(**raw.get("loop_detector", {})),
     )
 

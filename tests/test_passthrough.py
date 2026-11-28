@@ -125,8 +125,8 @@ async def test_non_streamed_request_reaches_engine_unchanged_and_returns_its_rep
             "presence_penalty": 0.0,
             "reasoning_budget_tokens": 4096,
             "reasoning_budget_message": (
-                "\n\nConsidering the limited time by the user, I have to give the solution"
-                " based on the thinking directly now.\n"
+                " Considering the limited time by the user, I have to give the solution"
+                " based on the thinking directly now."
             ),
         }
     ]

@@ -285,3 +285,12 @@ Sources: lmstudio.ai docs (live) and the docs source repo [`lmstudio-ai/docs`](h
 
 **NVIDIA**
 - [CUDA Programming Guide: Environment Variables](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html)
+
+## Update 2026-11-28: measured on the target machine
+
+The runtime eval (`docs/research/runtime-eval-2026-11-28.md`) confirmed or corrected the *(derived)* items:
+
+- **Priming with `n_predict: 0`:** one stray token is returned, as suspected, and the prompt is still cached.
+- **Stop-thinking control call:** it writes the budget message into `reasoning_content`.
+- **Checkpoint size:** 163.2 MiB per checkpoint (estimate was about 150).
+- **Correction to the PR #28869 note:** the forced `</think>` matches the next render only if the budget message's own edges tokenize identically. Qwen's documented nudge, with its leading `\n\n` and trailing `\n`, does not, and broke the next turn's cache. The proxy's default is now a space-prefixed message with no trailing newline.

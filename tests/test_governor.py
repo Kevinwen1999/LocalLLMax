@@ -20,8 +20,10 @@ COMPLETION: dict[str, Any] = {
     ],
 }
 
+# A leading space and no trailing newline, so the forced message tokenizes the same as the
+# re-rendered history and the next turn stays cached (runtime eval, 2026-11-28).
 BUDGET_MESSAGE = (
-    "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+    " Considering the limited time by the user, I have to give the solution based on the thinking directly now."
 )
 
 
@@ -275,6 +277,19 @@ async def test_loop_detector_settings_come_from_config(tmp_path: Path, engine: F
         )
 
     assert engine.control_calls == []
+
+
+async def test_a_configured_budget_message_is_sent_without_trailing_newlines(
+    tmp_path: Path, engine: FakeLlamaServer
+) -> None:
+    config = BASE_CONFIG + '\n[thinking]\nbudget_message = "Answer now.\\n\\n"\n'
+    engine.reply_json(COMPLETION)
+
+    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=config) as proxy:
+        await proxy.post("/v1/chat/completions", json={"model": "qwen3.8-passthrough", "messages": MESSAGES})
+
+    [sent] = engine.requests
+    assert sent["reasoning_budget_message"] == "Answer now."
 
 
 async def test_thinking_levels_come_from_config(tmp_path: Path, engine: FakeLlamaServer) -> None:
