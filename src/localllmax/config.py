@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-# Qwen3.8 model card sampler settings. `min_p` is explicit because llama.cpp defaults it to 0.05.
+# Qwen3.8 model card sampler settings, one set for thinking on and one for thinking level
+# "off". `min_p` is explicit because llama.cpp defaults it to 0.05.
 QWEN_THINKING_SAMPLING: dict[str, float | int] = {
     "temperature": 1.0,
     "top_p": 0.95,
@@ -24,8 +25,9 @@ QWEN_NON_THINKING_SAMPLING: dict[str, float | int] = {
     "presence_penalty": 1.5,
 }
 
-# Thinking levels and their reasoning budgets in tokens; "off" disables thinking.
+# Thinking levels and their reasoning budgets in tokens. A budget of 0 turns thinking off.
 DEFAULT_THINKING_LEVELS: dict[str, int] = {"off": 0, "low": 1024, "medium": 4096, "high": 12288}
+DEFAULT_THINKING_LEVEL = "medium"
 # The nudge Qwen documents for ending thinking early.
 DEFAULT_BUDGET_MESSAGE = (
     "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
@@ -33,16 +35,23 @@ DEFAULT_BUDGET_MESSAGE = (
 
 
 @dataclass(frozen=True)
+class LoopDetectorSettings:
+    """A loop is the latest `run_chars` of reasoning appearing `repeats` times within the
+    last `window_chars`. Characters stand in for tokens (about 4 per token), because the
+    stream carries text, not token ids: 120 characters is roughly a 30-token run."""
+
+    run_chars: int = 120
+    repeats: int = 3
+    window_chars: int = 4000
+
+
+@dataclass(frozen=True)
 class ThinkingSettings:
-    """Thinking levels and the governor's loop detector, shared by all profiles."""
+    """Thinking levels and the thinking governor's settings, shared by all profiles."""
 
     levels: dict[str, int]
     budget_message: str
-    # A loop is the last `loop_run_chars` of reasoning appearing `loop_repeats` times
-    # within the last `loop_window_chars`.
-    loop_run_chars: int
-    loop_repeats: int
-    loop_window_chars: int
+    loop_detector: LoopDetectorSettings
 
 # Profile kinds implemented so far; "managed" arrives with its own ticket.
 ProfileKind = Literal["passthrough"]
@@ -73,7 +82,7 @@ class Profile:
     # Sampler values that replace the Qwen defaults for this profile.
     sampling_overrides: dict[str, float | int]
     # The thinking level used when the harness doesn't ask for one.
-    thinking: str
+    default_thinking_level: str
 
 
 @dataclass(frozen=True)
@@ -113,9 +122,7 @@ def _parse_thinking(raw: dict[str, Any]) -> ThinkingSettings:
     return ThinkingSettings(
         levels={**DEFAULT_THINKING_LEVELS, **raw.get("levels", {})},
         budget_message=raw.get("budget_message", DEFAULT_BUDGET_MESSAGE),
-        loop_run_chars=int(raw.get("loop_run_chars", 120)),
-        loop_repeats=int(raw.get("loop_repeats", 3)),
-        loop_window_chars=int(raw.get("loop_window_chars", 4000)),
+        loop_detector=LoopDetectorSettings(**raw.get("loop_detector", {})),
     )
 
 
@@ -130,7 +137,7 @@ def _parse_profile(
     upstream = upstreams.get(raw["upstream"])
     if upstream is None:
         raise ValueError(f"profile {name!r} names unknown upstream {raw['upstream']!r}")
-    level = raw.get("thinking", "medium")
+    level = raw.get("default_thinking_level", DEFAULT_THINKING_LEVEL)
     if level not in thinking.levels:
         raise ValueError(
             f"profile {name!r} has thinking level {level!r}; levels: {', '.join(thinking.levels)}"
@@ -141,7 +148,7 @@ def _parse_profile(
         upstream=upstream,
         upstream_model=raw["upstream_model"],
         sampling_overrides=dict(raw.get("sampling", {})),
-        thinking=level,
+        default_thinking_level=level,
     )
 
 

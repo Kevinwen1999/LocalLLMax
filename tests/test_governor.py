@@ -37,15 +37,17 @@ async def test_profile_default_thinking_level_is_sent_as_a_reasoning_budget(
     assert sent["reasoning_budget_message"] == BUDGET_MESSAGE
 
 
-@pytest.mark.parametrize(("effort", "budget"), [("low", 1024), ("medium", 4096), ("high", 12288), ("xhigh", 12288)])
+@pytest.mark.parametrize(
+    ("reasoning_effort", "budget"), [("low", 1024), ("medium", 4096), ("high", 12288), ("xhigh", 12288)]
+)
 async def test_harness_reasoning_effort_overrides_the_profile_level(
-    proxy: httpx.AsyncClient, engine: FakeLlamaServer, effort: str, budget: int
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, reasoning_effort: str, budget: int
 ) -> None:
     engine.reply_json(COMPLETION)
 
     await proxy.post(
         "/v1/chat/completions",
-        json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "reasoning_effort": effort},
+        json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "reasoning_effort": reasoning_effort},
     )
 
     [sent] = engine.requests
@@ -55,9 +57,9 @@ async def test_harness_reasoning_effort_overrides_the_profile_level(
     assert "reasoning_effort" not in sent
 
 
-@pytest.mark.parametrize("effort", ["none", "minimal"])
+@pytest.mark.parametrize("reasoning_effort", ["none", "minimal"])
 async def test_thinking_off_disables_thinking_with_non_thinking_samplers(
-    proxy: httpx.AsyncClient, engine: FakeLlamaServer, effort: str
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, reasoning_effort: str
 ) -> None:
     engine.reply_json(COMPLETION)
 
@@ -66,7 +68,7 @@ async def test_thinking_off_disables_thinking_with_non_thinking_samplers(
         json={
             "model": "qwen3.8-passthrough",
             "messages": MESSAGES,
-            "reasoning_effort": effort,
+            "reasoning_effort": reasoning_effort,
             "chat_template_kwargs": {"preserve_thinking": True},
         },
     )
@@ -127,9 +129,13 @@ def reasoning_stream(reasoning: list[str], answer: str, completion_id: str) -> l
 
 
 LOOPING = ["Let me reconsider the problem again. "] * 15
-VARIED = [f"Step {i}: the {w} changes as light passes through air. " for i, w in enumerate(
-    ["colour", "angle", "phase", "intensity", "spectrum", "path", "speed", "density", "scatter", "result"]
-)]
+# Long enough (several thousand characters) to fill the loop detector's window, but never repeating.
+VARIED = [
+    f"Step {i}: consider how the {w} of light at {i * 7} nm shifts once it meets air molecule {i * 13}. "
+    for i, w in enumerate(
+        ["colour", "angle", "phase", "intensity", "spectrum", "path", "speed", "density", "scatter", "result"] * 6
+    )
+]
 
 
 async def test_looping_reasoning_triggers_one_stop_thinking_call_and_the_answer_still_arrives(
@@ -222,8 +228,59 @@ async def test_reaching_the_budget_without_streaming_is_logged(
     assert "completion=chatcmpl-budget2" in record.getMessage()
 
 
+async def test_a_loop_ended_by_the_governor_is_not_also_logged_as_budget_reached(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    # If the engine also writes the budget message when thinking is ended early, that's the
+    # governor's doing, not the budget running out.
+    engine.reply_stream(reasoning_stream([*LOOPING, BUDGET_MESSAGE], "Rayleigh scattering.", "chatcmpl-loop"))
+    caplog.set_level(logging.INFO, logger="localllmax")
+
+    await proxy.post(
+        "/v1/chat/completions",
+        json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "stream": True},
+    )
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("thinking loop" in m for m in messages)
+    assert not any("thinking budget reached" in m for m in messages)
+
+
+async def test_a_refused_stop_thinking_call_is_logged(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    engine.control_status = 404
+    engine.reply_stream(reasoning_stream(LOOPING, "Rayleigh scattering.", "chatcmpl-loop"))
+    caplog.set_level(logging.INFO, logger="localllmax")
+
+    response = await proxy.post(
+        "/v1/chat/completions",
+        json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "stream": True},
+    )
+
+    assert response.status_code == 200
+    [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert "chatcmpl-loop" in warning.getMessage()
+    assert "404" in warning.getMessage()
+
+
+async def test_loop_detector_settings_come_from_config(tmp_path: Path, engine: FakeLlamaServer) -> None:
+    config = BASE_CONFIG + "\n[thinking.loop_detector]\nrepeats = 50\n"
+    engine.reply_stream(reasoning_stream(LOOPING, "Rayleigh scattering.", "chatcmpl-loop"))
+
+    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=config) as proxy:
+        await proxy.post(
+            "/v1/chat/completions",
+            json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "stream": True},
+        )
+
+    assert engine.control_calls == []
+
+
 async def test_thinking_levels_come_from_config(tmp_path: Path, engine: FakeLlamaServer) -> None:
-    config = BASE_CONFIG.replace('upstream_model = "qwen3.8-27b"', 'upstream_model = "qwen3.8-27b"\nthinking = "high"')
+    config = BASE_CONFIG.replace(
+        'upstream_model = "qwen3.8-27b"', 'upstream_model = "qwen3.8-27b"\ndefault_thinking_level = "high"'
+    )
     config += '\n[thinking.levels]\nhigh = 9000\n'
     engine.reply_json(COMPLETION)
 

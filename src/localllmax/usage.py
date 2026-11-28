@@ -20,8 +20,11 @@ class UsageWatcher:
         self._profile_name = profile_name
         self._usage: dict[str, Any] = {}
         self._timings: dict[str, Any] = {}
+        self._completion_id: str | None = None
 
     def observe(self, payload: dict[str, Any]) -> None:
+        if self._completion_id is None and isinstance(payload.get("id"), str):
+            self._completion_id = payload["id"]
         if isinstance(payload.get("usage"), dict):
             self._usage = payload["usage"]
         if isinstance(payload.get("timings"), dict):
@@ -37,10 +40,13 @@ class UsageWatcher:
         prompt = self._usage.get("prompt_tokens")
         if prompt is None and cached is not None and processed is not None:
             prompt = cached + processed
+        completion = self._usage.get("completion_tokens", self._timings.get("predicted_n"))
         log.info(
-            "profile=%s prompt_tokens=%s cached_tokens=%s processed_tokens=%s",
+            "profile=%s completion=%s prompt_tokens=%s cached_tokens=%s processed_tokens=%s completion_tokens=%s",
             self._profile_name,
+            self._completion_id,
             prompt,
             cached,
             processed,
+            completion,
         )

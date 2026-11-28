@@ -55,3 +55,11 @@ _Avoid_: checkpoint (that word means the inference engine's cache checkpoints), 
 **Thinking level**:
 How much the model may reason before answering: off, or a named budget such as low, medium or high. Each profile sets a default, and a harness may override it.
 _Avoid_: reasoning mode, effort (except when naming the harness's `reasoning_effort` field)
+
+**Reasoning budget**:
+The most thinking tokens a thinking level allows in one reply. When it runs out, the model is nudged to stop thinking and answer.
+_Avoid_: thinking limit, max reasoning
+
+**Thinking governor**:
+The part of the proxy that sets each request's thinking level and ends thinking early when the reasoning starts repeating itself.
+_Avoid_: reasoning controller, think limiter

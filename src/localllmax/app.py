@@ -119,7 +119,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 payload = reply.json()
                 usage.observe(payload)
                 usage.log()
-                if prepared.thinking:
+                if prepared.thinking_on:
                     ThinkingWatcher(config.thinking, profile.name, prepared).observe_completion(payload)
             return Response(reply.content, status_code=reply.status_code, media_type="application/json")
 
@@ -142,19 +142,27 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
 
         async def end_thinking() -> None:
             try:
-                await client.post(
+                control = await client.post(
                     f"{upstream_url}/v1/chat/completions/control",
                     json={"id": watcher.completion_id, "action": "reasoning_end"},
                 )
             except httpx.TransportError as exc:
                 log.warning("could not end thinking for completion %s: %s", watcher.completion_id, exc)
+                return
+            if control.status_code != 200:
+                log.warning(
+                    "engine refused to end thinking for completion %s: HTTP %d %s",
+                    watcher.completion_id,
+                    control.status_code,
+                    control.text[:200],
+                )
 
         async def relay() -> AsyncIterator[bytes]:
             try:
                 async for data in reply.aiter_bytes():
                     for event in decoder.feed(data):
                         usage.observe(event)
-                        if prepared.thinking and watcher.observe(event):
+                        if prepared.thinking_on and watcher.observe(event):
                             await end_thinking()
                     yield data
                 usage.log()

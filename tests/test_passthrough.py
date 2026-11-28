@@ -261,7 +261,10 @@ async def test_streamed_reply_logs_prompt_and_cached_token_counts(
         json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "stream": True},
     )
 
-    assert "profile=qwen3.8-passthrough prompt_tokens=900 cached_tokens=850 processed_tokens=50" in caplog.text
+    assert (
+        "profile=qwen3.8-passthrough completion=chatcmpl-2 prompt_tokens=900 cached_tokens=850"
+        " processed_tokens=50 completion_tokens=40"
+    ) in caplog.text
 
 
 async def test_non_streamed_reply_logs_prompt_and_cached_token_counts(
@@ -278,13 +281,16 @@ async def test_non_streamed_reply_logs_prompt_and_cached_token_counts(
 
     await proxy.post("/v1/chat/completions", json={"model": "qwen3.8-passthrough", "messages": MESSAGES})
 
-    assert "profile=qwen3.8-passthrough prompt_tokens=120 cached_tokens=100 processed_tokens=20" in caplog.text
+    assert (
+        "profile=qwen3.8-passthrough completion=chatcmpl-1 prompt_tokens=120 cached_tokens=100"
+        " processed_tokens=20 completion_tokens=12"
+    ) in caplog.text
 
 
 async def test_streamed_reply_with_only_engine_timings_still_logs_token_counts(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
 ) -> None:
-    engine.reply_stream([*STREAM[:-1], chunk({}, "stop", timings={"cache_n": 700, "prompt_n": 30})])
+    engine.reply_stream([*STREAM[:-1], chunk({}, "stop", timings={"cache_n": 700, "prompt_n": 30, "predicted_n": 25})])
     caplog.set_level(logging.INFO, logger="localllmax")
 
     await proxy.post(
@@ -292,7 +298,10 @@ async def test_streamed_reply_with_only_engine_timings_still_logs_token_counts(
         json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "stream": True},
     )
 
-    assert "profile=qwen3.8-passthrough prompt_tokens=730 cached_tokens=700 processed_tokens=30" in caplog.text
+    assert (
+        "profile=qwen3.8-passthrough completion=chatcmpl-2 prompt_tokens=730 cached_tokens=700"
+        " processed_tokens=30 completion_tokens=25"
+    ) in caplog.text
 
 
 @pytest.mark.parametrize("stream", [False, True])

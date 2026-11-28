@@ -33,6 +33,7 @@ class FakeLlamaServer:
 
     requests: list[dict[str, Any]] = field(default_factory=list)
     control_calls: list[dict[str, Any]] = field(default_factory=list)
+    control_status: int = 200
     max_in_flight: int = 0
     _in_flight: int = 0
     _replies: list[_Reply] = field(default_factory=list)
@@ -53,7 +54,7 @@ class FakeLlamaServer:
 
     async def _control(self, request: Request) -> Response:
         self.control_calls.append(await request.json())
-        return JSONResponse({"success": True})
+        return JSONResponse({"success": self.control_status == 200}, status_code=self.control_status)
 
     async def _chat(self, request: Request) -> Response:
         self.requests.append(await request.json())
