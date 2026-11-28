@@ -45,6 +45,24 @@ def upstream_unavailable(url: str, exc: httpx.TransportError) -> JSONResponse:
     )
 
 
+def engine_error(status: int, content: bytes) -> Response:
+    """Pass an engine error on to the harness, translating llama-server's context overflow
+    into OpenAI's standard error so harnesses know to compact their own history."""
+    try:
+        error = json.loads(content).get("error", {})
+    except (ValueError, AttributeError):
+        error = {}
+    if isinstance(error, dict) and error.get("type") == "exceed_context_size_error":
+        return openai_error(
+            400,
+            "context_length_exceeded",
+            f"This model's maximum context length is {error.get('n_ctx')} tokens. However, your messages "
+            f"resulted in {error.get('n_prompt_tokens')} tokens. Please reduce the length of the messages.",
+            param="messages",
+        )
+    return Response(content, status_code=status, media_type="application/json")
+
+
 class _SlotHold:
     """One acquisition of the generation slot, released exactly once however the request ends."""
 
@@ -115,12 +133,13 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 return upstream_unavailable(upstream_url, exc)
             finally:
                 hold.release()
-            if reply.status_code == 200:
-                payload = reply.json()
-                usage.observe(payload)
-                usage.log()
-                if prepared.thinking_on:
-                    ThinkingWatcher(config.thinking, profile.name, prepared).observe_completion(payload)
+            if reply.status_code != 200:
+                return engine_error(reply.status_code, reply.content)
+            payload = reply.json()
+            usage.observe(payload)
+            usage.log()
+            if prepared.thinking_on:
+                ThinkingWatcher(config.thinking, profile.name, prepared).observe_completion(payload)
             return Response(reply.content, status_code=reply.status_code, media_type="application/json")
 
         try:
@@ -135,7 +154,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             content = await reply.aread()
             await reply.aclose()
             hold.release()
-            return Response(content, status_code=reply.status_code, media_type="application/json")
+            return engine_error(reply.status_code, content)
 
         decoder = SseDecoder()
         watcher = ThinkingWatcher(config.thinking, profile.name, prepared)
