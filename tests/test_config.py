@@ -1,0 +1,25 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from localllmax.config import load_config
+from tests.conftest import BASE_CONFIG
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.20", "::"])
+def test_proxy_refuses_to_listen_beyond_localhost(tmp_path: Path, host: str) -> None:
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(BASE_CONFIG.replace('host = "127.0.0.1"', f'host = "{host}"'))
+
+    with pytest.raises(ValueError, match="localhost"):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
+def test_proxy_accepts_loopback_hosts(tmp_path: Path, host: str) -> None:
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(BASE_CONFIG.replace('host = "127.0.0.1"', f'host = "{host}"'))
+
+    assert load_config(config_file).proxy.host == host

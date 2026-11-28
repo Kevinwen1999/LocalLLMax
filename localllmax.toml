@@ -1,0 +1,25 @@
+# LocalLLMax config: the one file for ports, upstreams and profiles.
+
+[proxy]
+# Loopback only; any other address is refused at startup.
+host = "127.0.0.1"
+port = 4000
+
+# The main llama-server (RTX 3090). 9931 is llama-server's default port.
+[upstream.main]
+url = "http://127.0.0.1:9931"
+
+# Profiles are chosen by the model name a harness selects (ADR 0004).
+[profiles."qwen3.8-passthrough"]
+kind = "passthrough"
+upstream = "main"
+upstream_model = "qwen3.8-27b"
+
+# Sampler defaults are the Qwen3.8 thinking-mode values from the model card.
+# Override any of them per profile; values a harness sends always win.
+# [profiles."qwen3.8-passthrough".sampling]
+# temperature = 1.0
+# top_p = 0.95
+# top_k = 20
+# min_p = 0.0
+# presence_penalty = 0.0
