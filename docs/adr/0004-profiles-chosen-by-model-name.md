@@ -1,0 +1,3 @@
+# Profiles are chosen by model name
+
+The endpoint serves several harnesses on localhost with no auth. Chat UIs want the proxy to manage memory, but coding agents manage their own context and break if their history (tool-call pairs, their own compaction) is rewritten. So each request runs under a profile, either managed or passthrough, selected by the `model` field (e.g. `qwen3.8-managed`, `qwen3.8-passthrough`). Every harness already lets you choose a model name, and new profiles are just new names. Auth-based or per-port selection was rejected for v1 because the proxy listens on localhost only.

@@ -1,0 +1,57 @@
+# LocalLLMax
+
+A shared, OpenAI-compatible endpoint that lets several harnesses hold long coding and research conversations with a local model whose working window is kept small.
+
+## Language
+
+**Harness**:
+Any client program that sends requests to the proxy, such as a chat UI, a coding agent, or a script.
+_Avoid_: client, app, front-end
+
+**Profile**:
+The named set of behaviours the proxy applies to a harness's requests. Every request runs under exactly one profile.
+_Avoid_: mode, preset, config
+
+**Managed profile**:
+A profile in which the proxy, not the harness, decides which parts of a conversation reach the model on each turn.
+_Avoid_: memory mode, smart mode
+
+**Passthrough profile**:
+A profile in which the conversation reaches the model exactly as the harness sent it, apart from thinking control. Meant for harnesses that manage their own context.
+_Avoid_: raw mode, direct mode
+
+## Conversations and memory
+
+**Conversation**:
+An ordered history of messages that the proxy recognises as continuing across requests, whether from a harness-supplied ID or because one request's messages extend another's.
+_Avoid_: chat, session, thread
+
+**Branch**:
+A new conversation that shares an earlier conversation's history up to some message and then differs, as when a harness edits or regenerates an earlier message.
+_Avoid_: fork, copy
+
+**Core memory**:
+The pinned facts belonging to one managed conversation, which reach the model on every turn of that conversation.
+_Avoid_: facts, notes, state
+
+**Global memory**:
+A single hand-editable block of facts about the user that reaches the model in every managed conversation.
+_Avoid_: profile (that word means something else here), about-me, persona
+
+**Compaction**:
+The occasional event in a managed conversation where the oldest turns leave the model's view, are folded into the conversation's summary and core memory, and lose their thinking. It is the only time the stable start of the prompt changes.
+_Avoid_: eviction (one part of compaction), cleanup, truncation
+
+**Transcript**:
+The word-for-word record of every message in a conversation, kept even after those messages have left the model's view through compaction.
+_Avoid_: log, history (the messages a harness sends), archive
+
+**Snapshot**:
+A saved copy of a conversation's summary and core memory as they stood right after one compaction. A branch starts from the latest snapshot taken at or before its branch point.
+_Avoid_: checkpoint (that word means the inference engine's cache checkpoints), backup
+
+## Thinking
+
+**Thinking level**:
+How much the model may reason before answering: off, or a named budget such as low, medium or high. Each profile sets a default, and a harness may override it.
+_Avoid_: reasoning mode, effort (except when naming the harness's `reasoning_effort` field)
