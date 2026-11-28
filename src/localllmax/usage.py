@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any
 
@@ -10,7 +9,7 @@ log = logging.getLogger("localllmax.usage")
 
 
 class UsageWatcher:
-    """Collects token counts from a JSON reply or from SSE bytes as they stream past.
+    """Collects token counts from a JSON reply or from each streamed event.
 
     llama-server reports `timings` (cache_n = prompt tokens served from cache, prompt_n =
     prompt tokens processed) on its final chunk even when the harness didn't ask for
@@ -19,32 +18,14 @@ class UsageWatcher:
 
     def __init__(self, profile_name: str) -> None:
         self._profile_name = profile_name
-        self._buffer = b""
         self._usage: dict[str, Any] = {}
         self._timings: dict[str, Any] = {}
 
-    def observe_json(self, payload: dict[str, Any]) -> None:
+    def observe(self, payload: dict[str, Any]) -> None:
         if isinstance(payload.get("usage"), dict):
             self._usage = payload["usage"]
         if isinstance(payload.get("timings"), dict):
             self._timings = payload["timings"]
-
-    def observe_sse(self, data: bytes) -> None:
-        self._buffer += data
-        *events, self._buffer = self._buffer.split(b"\n\n")
-        for event in events:
-            for line in event.splitlines():
-                if not line.startswith(b"data:"):
-                    continue
-                payload_bytes = line[len(b"data:"):].strip()
-                if payload_bytes == b"[DONE]":
-                    continue
-                try:
-                    payload = json.loads(payload_bytes)
-                except ValueError:
-                    continue
-                if isinstance(payload, dict):
-                    self.observe_json(payload)
 
     def log(self) -> None:
         if not self._usage and not self._timings:

@@ -25,10 +25,12 @@ upstream_model = "qwen3.8-27b"
 """
 
 
-def make_proxy(tmp_path: Path, upstream_transport: httpx.AsyncBaseTransport) -> httpx.AsyncClient:
-    """An HTTP client for a proxy configured with BASE_CONFIG, forwarding through `upstream_transport`."""
+def make_proxy(
+    tmp_path: Path, upstream_transport: httpx.AsyncBaseTransport, *, config: str = BASE_CONFIG
+) -> httpx.AsyncClient:
+    """An HTTP client for a proxy configured with `config`, forwarding through `upstream_transport`."""
     config_file = tmp_path / "localllmax.toml"
-    config_file.write_text(BASE_CONFIG)
+    config_file.write_text(config)
     app = create_app(load_config(config_file), upstream_transport=upstream_transport)
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test")
 

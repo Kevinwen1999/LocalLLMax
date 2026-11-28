@@ -111,7 +111,8 @@ async def test_non_streamed_request_reaches_engine_unchanged_and_returns_its_rep
 
     assert response.status_code == 200
     assert response.json() == COMPLETION
-    # Only the model name (mapped to the engine's) and the sampler defaults differ from what was sent.
+    # Only the model name (mapped to the engine's), sampler defaults and the thinking
+    # governor's reasoning budget differ from what was sent.
     assert engine.requests == [
         {
             "model": "qwen3.8-27b",
@@ -122,6 +123,11 @@ async def test_non_streamed_request_reaches_engine_unchanged_and_returns_its_rep
             "top_k": 20,
             "min_p": 0.0,
             "presence_penalty": 0.0,
+            "reasoning_budget_tokens": 4096,
+            "reasoning_budget_message": (
+                "\n\nConsidering the limited time by the user, I have to give the solution"
+                " based on the thinking directly now.\n"
+            ),
         }
     ]
 

@@ -16,7 +16,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from localllmax.config import Config, Profile
+from localllmax.config import Config
+from localllmax.governor import InvalidRequest, ThinkingWatcher, prepare_request
+from localllmax.sse import SseDecoder
 from localllmax.usage import UsageWatcher
 
 log = logging.getLogger("localllmax.proxy")
@@ -41,14 +43,6 @@ def upstream_unavailable(url: str, exc: httpx.TransportError) -> JSONResponse:
     return openai_error(
         502, "upstream_unavailable", f"The inference engine at {url} is unavailable.", error_type="server_error"
     )
-
-
-def forwarded_body(profile: Profile, body: dict[str, Any]) -> dict[str, Any]:
-    """The harness's request as the engine should see it: sampler defaults fill gaps, the
-    model name maps to the engine's, and nothing else changes. A harness value of null
-    counts as unset, so it can't erase a default such as `min_p: 0`."""
-    harness = {k: v for k, v in body.items() if not (k in profile.sampling and v is None)}
-    return {**profile.sampling, **harness, "model": profile.upstream_model}
 
 
 class _SlotHold:
@@ -101,9 +95,14 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 404, "model_not_found", f"Unknown model {model!r}. Valid models: {valid}.", param="model"
             )
 
+        try:
+            prepared = prepare_request(profile, config.thinking, body)
+        except InvalidRequest as exc:
+            return openai_error(400, "invalid_value", str(exc), param=exc.param)
+
         upstream_url = profile.upstream.url
         upstream_request = client.build_request(
-            "POST", f"{upstream_url}/v1/chat/completions", json=forwarded_body(profile, body)
+            "POST", f"{upstream_url}/v1/chat/completions", json=prepared.body
         )
         usage = UsageWatcher(profile.name)
         hold = _SlotHold(generation_slot)
@@ -117,8 +116,11 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             finally:
                 hold.release()
             if reply.status_code == 200:
-                usage.observe_json(reply.json())
+                payload = reply.json()
+                usage.observe(payload)
                 usage.log()
+                if prepared.thinking:
+                    ThinkingWatcher(config.thinking, profile.name, prepared).observe_completion(payload)
             return Response(reply.content, status_code=reply.status_code, media_type="application/json")
 
         try:
@@ -135,10 +137,25 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             hold.release()
             return Response(content, status_code=reply.status_code, media_type="application/json")
 
+        decoder = SseDecoder()
+        watcher = ThinkingWatcher(config.thinking, profile.name, prepared)
+
+        async def end_thinking() -> None:
+            try:
+                await client.post(
+                    f"{upstream_url}/v1/chat/completions/control",
+                    json={"id": watcher.completion_id, "action": "reasoning_end"},
+                )
+            except httpx.TransportError as exc:
+                log.warning("could not end thinking for completion %s: %s", watcher.completion_id, exc)
+
         async def relay() -> AsyncIterator[bytes]:
             try:
                 async for data in reply.aiter_bytes():
-                    usage.observe_sse(data)
+                    for event in decoder.feed(data):
+                        usage.observe(event)
+                        if prepared.thinking and watcher.observe(event):
+                            await end_thinking()
                     yield data
                 usage.log()
             finally:

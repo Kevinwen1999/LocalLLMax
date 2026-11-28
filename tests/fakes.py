@@ -32,6 +32,7 @@ class FakeLlamaServer:
     """A fake llama-server that plays back scripted replies in order."""
 
     requests: list[dict[str, Any]] = field(default_factory=list)
+    control_calls: list[dict[str, Any]] = field(default_factory=list)
     max_in_flight: int = 0
     _in_flight: int = 0
     _replies: list[_Reply] = field(default_factory=list)
@@ -43,7 +44,16 @@ class FakeLlamaServer:
         self._replies.append(_Reply(stream_events=events, delay=delay))
 
     def app(self) -> Starlette:
-        return Starlette(routes=[Route("/v1/chat/completions", self._chat, methods=["POST"])])
+        return Starlette(
+            routes=[
+                Route("/v1/chat/completions", self._chat, methods=["POST"]),
+                Route("/v1/chat/completions/control", self._control, methods=["POST"]),
+            ]
+        )
+
+    async def _control(self, request: Request) -> Response:
+        self.control_calls.append(await request.json())
+        return JSONResponse({"success": True})
 
     async def _chat(self, request: Request) -> Response:
         self.requests.append(await request.json())
