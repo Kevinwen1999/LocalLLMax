@@ -142,7 +142,7 @@ def _parse(raw: dict[str, Any], base_dir: Path) -> Config:
 
     thinking = _parse_thinking(raw.get("thinking", {}))
     upstreams = {
-        name: Upstream(name=name, url=u["url"], launch=_parse_launch(u.get("launch")))
+        name: Upstream(name=name, url=u["url"], launch=_parse_launch(u.get("launch"), base_dir))
         for name, u in raw.get("upstream", {}).items()
     }
     profiles = {
@@ -164,11 +164,11 @@ def _parse(raw: dict[str, Any], base_dir: Path) -> Config:
     )
 
 
-def _parse_launch(raw: dict[str, Any] | None) -> LaunchSettings | None:
+def _parse_launch(raw: dict[str, Any] | None, base_dir: Path) -> LaunchSettings | None:
     if raw is None:
         return None
     fields = dict(raw)
-    fields["model"] = Path(fields["model"]).expanduser()
+    fields["model"] = _resolve(fields["model"], base_dir)
     fields["extra_args"] = tuple(fields.get("extra_args", ()))
     return LaunchSettings(**fields)
 

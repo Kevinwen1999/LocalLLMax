@@ -6,7 +6,7 @@
 host = "127.0.0.1"
 port = 4000
 
-# The pinned llama.cpp build (CUDA 12.4 binaries; the driver supports up to CUDA 13.2).
+# The pinned llama.cpp build (CUDA 12.4 binaries; use the 13.5 ones only if nvidia-smi shows CUDA 13.5+).
 # Download: gh release download b12835 --repo ggml-org/llama.cpp
 #   --pattern llama-b12835-bin-win-cuda-12.4-x64.zip --pattern cudart-llama-bin-win-cuda-12.4-x64.zip
 # and extract both into tools/llama.cpp/b12835/. Relative paths are relative to this file.
@@ -30,7 +30,7 @@ cache_type_v = "q8_0"
 flash_attn = "on"
 cache_ram_mib = 24576
 # Speculative decoding from the model's built-in MTP head. Off until the eval (#12) shows
-# it is faster and free of the known long-session garbage-output issue on CUDA/Windows.
+# it is faster and free of the known garbage-output issue on long-running CUDA/Windows servers.
 mtp = false
 
 # Worker model for compaction jobs, on the RTX 3070.

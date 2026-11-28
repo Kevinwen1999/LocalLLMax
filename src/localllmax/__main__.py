@@ -7,18 +7,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 from pathlib import Path
 
 import uvicorn
 
 from localllmax.app import create_app
-from localllmax.config import Config, load_config
+from localllmax.config import load_config
 from localllmax.launcher import engines_running
-
-
-def serve(config: Config) -> None:
-    uvicorn.run(create_app(config), host=config.proxy.host, port=config.proxy.port)
 
 
 def main() -> None:
@@ -29,14 +26,10 @@ def main() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     config = load_config(args.config)
-    if args.command == "up":
-        with engines_running(config):
-            logging.getLogger("localllmax").info(
-                "proxy at http://%s:%d/v1", config.proxy.host, config.proxy.port
-            )
-            serve(config)
-    else:
-        serve(config)
+    servers = engines_running(config) if args.command == "up" else contextlib.nullcontext()
+    with servers:
+        # Uvicorn logs "Uvicorn running on ..." once the proxy is actually listening.
+        uvicorn.run(create_app(config), host=config.proxy.host, port=config.proxy.port)
 
 
 if __name__ == "__main__":
