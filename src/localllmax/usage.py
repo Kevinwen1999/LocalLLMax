@@ -10,10 +10,15 @@ log = logging.getLogger("localllmax.usage")
 
 
 class UsageWatcher:
-    """Collects token counts from a JSON reply or from SSE bytes as they stream past."""
+    """Collects token counts from a JSON reply or from SSE bytes as they stream past.
 
-    def __init__(self, profile: str) -> None:
-        self._profile = profile
+    llama-server reports `timings` (cache_n = prompt tokens served from cache, prompt_n =
+    prompt tokens processed) on its final chunk even when the harness didn't ask for
+    `usage`, so the prompt size can be recovered from timings alone.
+    """
+
+    def __init__(self, profile_name: str) -> None:
+        self._profile_name = profile_name
         self._buffer = b""
         self._usage: dict[str, Any] = {}
         self._timings: dict[str, Any] = {}
@@ -24,18 +29,18 @@ class UsageWatcher:
         if isinstance(payload.get("timings"), dict):
             self._timings = payload["timings"]
 
-    def observe_sse(self, raw: bytes) -> None:
-        self._buffer += raw
+    def observe_sse(self, data: bytes) -> None:
+        self._buffer += data
         *events, self._buffer = self._buffer.split(b"\n\n")
         for event in events:
             for line in event.splitlines():
                 if not line.startswith(b"data:"):
                     continue
-                data = line[len(b"data:"):].strip()
-                if data == b"[DONE]":
+                payload_bytes = line[len(b"data:"):].strip()
+                if payload_bytes == b"[DONE]":
                     continue
                 try:
-                    payload = json.loads(data)
+                    payload = json.loads(payload_bytes)
                 except ValueError:
                     continue
                 if isinstance(payload, dict):
@@ -43,15 +48,18 @@ class UsageWatcher:
 
     def log(self) -> None:
         if not self._usage and not self._timings:
-            log.info("profile=%s no token counts reported", self._profile)
+            log.info("profile=%s no token counts reported", self._profile_name)
             return
         details = self._usage.get("prompt_tokens_details") or {}
         cached = self._timings.get("cache_n", details.get("cached_tokens"))
         processed = self._timings.get("prompt_n")
+        prompt = self._usage.get("prompt_tokens")
+        if prompt is None and cached is not None and processed is not None:
+            prompt = cached + processed
         log.info(
             "profile=%s prompt_tokens=%s cached_tokens=%s processed_tokens=%s",
-            self._profile,
-            self._usage.get("prompt_tokens"),
+            self._profile_name,
+            prompt,
             cached,
             processed,
         )

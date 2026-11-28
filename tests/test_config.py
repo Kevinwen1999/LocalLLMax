@@ -17,6 +17,14 @@ def test_proxy_refuses_to_listen_beyond_localhost(tmp_path: Path, host: str) -> 
         load_config(config_file)
 
 
+def test_profile_of_an_unknown_kind_is_refused(tmp_path: Path) -> None:
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(BASE_CONFIG.replace('kind = "passthrough"', 'kind = "managed"'))
+
+    with pytest.raises(ValueError, match="kind"):
+        load_config(config_file)
+
+
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
 def test_proxy_accepts_loopback_hosts(tmp_path: Path, host: str) -> None:
     config_file = tmp_path / "localllmax.toml"

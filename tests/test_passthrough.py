@@ -8,9 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
-from localllmax.app import create_app
-from localllmax.config import load_config
-from tests.conftest import BASE_CONFIG
+from tests.conftest import make_proxy
 from tests.fakes import FakeLlamaServer, parse_sse
 
 
@@ -113,10 +111,50 @@ async def test_non_streamed_request_reaches_engine_unchanged_and_returns_its_rep
 
     assert response.status_code == 200
     assert response.json() == COMPLETION
+    # Only the model name (mapped to the engine's) and the sampler defaults differ from what was sent.
+    assert engine.requests == [
+        {
+            "model": "qwen3.8-27b",
+            "messages": MESSAGES,
+            "tools": TOOLS,
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence_penalty": 0.0,
+        }
+    ]
+
+
+async def test_null_sampler_values_from_harness_do_not_erase_defaults(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer
+) -> None:
+    engine.reply_json(COMPLETION)
+
+    await proxy.post(
+        "/v1/chat/completions",
+        json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "min_p": None, "temperature": None},
+    )
+
     [sent] = engine.requests
-    assert sent["messages"] == MESSAGES
-    assert sent["tools"] == TOOLS
-    assert sent["model"] == "qwen3.8-27b"
+    assert sent["min_p"] == 0.0
+    assert sent["temperature"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"not json", b'{"model": ["qwen3.8-passthrough"], "messages": []}', b"[1, 2]"],
+)
+async def test_malformed_request_gets_an_invalid_request_error(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, content: bytes
+) -> None:
+    response = await proxy.post(
+        "/v1/chat/completions", content=content, headers={"content-type": "application/json"}
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert engine.requests == []
 
 
 async def test_streamed_request_returns_engine_events_in_order(
@@ -237,15 +275,26 @@ async def test_non_streamed_reply_logs_prompt_and_cached_token_counts(
     assert "profile=qwen3.8-passthrough prompt_tokens=120 cached_tokens=100 processed_tokens=20" in caplog.text
 
 
+async def test_streamed_reply_with_only_engine_timings_still_logs_token_counts(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    engine.reply_stream([*STREAM[:-1], chunk({}, "stop", timings={"cache_n": 700, "prompt_n": 30})])
+    caplog.set_level(logging.INFO, logger="localllmax")
+
+    await proxy.post(
+        "/v1/chat/completions",
+        json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "stream": True},
+    )
+
+    assert "profile=qwen3.8-passthrough prompt_tokens=730 cached_tokens=700 processed_tokens=30" in caplog.text
+
+
 @pytest.mark.parametrize("stream", [False, True])
 async def test_unreachable_engine_returns_a_bad_gateway_error(tmp_path: Path, stream: bool) -> None:
     def refuse(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused", request=request)
 
-    config_file = tmp_path / "localllmax.toml"
-    config_file.write_text(BASE_CONFIG)
-    app = create_app(load_config(config_file), upstream_transport=httpx.MockTransport(refuse))
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as proxy:
+    async with make_proxy(tmp_path, httpx.MockTransport(refuse)) as proxy:
         response = await proxy.post(
             "/v1/chat/completions",
             json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "stream": stream},

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
@@ -24,7 +24,13 @@ upstream = "main"
 upstream_model = "qwen3.8-27b"
 """
 
-ProxyFactory = Callable[..., httpx.AsyncClient]
+
+def make_proxy(tmp_path: Path, upstream_transport: httpx.AsyncBaseTransport) -> httpx.AsyncClient:
+    """An HTTP client for a proxy configured with BASE_CONFIG, forwarding through `upstream_transport`."""
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(BASE_CONFIG)
+    app = create_app(load_config(config_file), upstream_transport=upstream_transport)
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test")
 
 
 @pytest.fixture
@@ -34,14 +40,6 @@ def engine() -> FakeLlamaServer:
 
 @pytest.fixture
 async def proxy(tmp_path: Path, engine: FakeLlamaServer) -> AsyncIterator[httpx.AsyncClient]:
-    """An HTTP client for a proxy configured with BASE_CONFIG, backed by the fake engine."""
-    config_file = tmp_path / "localllmax.toml"
-    config_file.write_text(BASE_CONFIG)
-    app = create_app(
-        load_config(config_file),
-        upstream_transport=httpx.ASGITransport(app=engine.app()),
-    )
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://proxy.test"
-    ) as client:
+    """A proxy backed by the fake engine."""
+    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app())) as client:
         yield client

@@ -7,8 +7,9 @@ requests it received. Nothing here knows about the proxy's internals.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -53,27 +54,26 @@ class FakeLlamaServer:
             return StreamingResponse(
                 self._stream(reply.stream_events, reply.delay), media_type="text/event-stream"
             )
-        await self._occupy(reply.delay)
+        with self._generating():
+            await asyncio.sleep(reply.delay)
         return JSONResponse(reply.body, status_code=reply.status)
 
-    async def _occupy(self, delay: float) -> None:
+    @contextlib.contextmanager
+    def _generating(self) -> Iterator[None]:
+        """Track how many generations overlap, so tests can check the proxy serialises them."""
         self._in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self._in_flight)
         try:
-            await asyncio.sleep(delay)
+            yield
         finally:
             self._in_flight -= 1
 
     async def _stream(self, events: list[dict[str, Any]], delay: float) -> AsyncIterator[bytes]:
-        self._in_flight += 1
-        self.max_in_flight = max(self.max_in_flight, self._in_flight)
-        try:
+        with self._generating():
             for event in events:
                 await asyncio.sleep(delay)
                 yield sse(event)
             yield b"data: [DONE]\n\n"
-        finally:
-            self._in_flight -= 1
 
 
 def sse(event: dict[str, Any]) -> bytes:
