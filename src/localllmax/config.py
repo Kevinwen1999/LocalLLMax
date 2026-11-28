@@ -64,11 +64,45 @@ class ProxySettings:
 
 
 @dataclass(frozen=True)
+class LaunchSettings:
+    """How the startup command runs one llama-server instance."""
+
+    # Matched against `nvidia-smi` GPU names, e.g. "RTX 3090"; the server sees only that GPU.
+    gpu: str
+    # `~` expands to the user's home, so the file can name LM Studio's model folder portably.
+    model: Path
+    ctx_size: int
+    # The model name the server answers to; profiles send it as `upstream_model`.
+    alias: str | None = None
+    parallel: int = 1
+    cache_type_k: str = "f16"
+    cache_type_v: str = "f16"
+    flash_attn: str = "auto"
+    # Host-RAM prompt cache in MiB (llama-server's default is 8192).
+    cache_ram_mib: int | None = None
+    # Speculative decoding from the model's built-in multi-token-prediction head.
+    mtp: bool = False
+    embeddings: bool = False
+    extra_args: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Upstream:
     """A llama-server instance the proxy forwards to."""
 
     name: str
     url: str
+    launch: LaunchSettings | None = None
+
+
+@dataclass(frozen=True)
+class EngineSettings:
+    """Where the pinned llama-server build lives, for the startup command."""
+
+    llama_server: Path
+    # The build the config was written for; the startup command warns on a mismatch.
+    build: str | None
+    log_dir: Path
 
 
 @dataclass(frozen=True)
@@ -91,31 +125,58 @@ class Config:
     upstreams: dict[str, Upstream]
     profiles: dict[str, Profile]
     thinking: ThinkingSettings
+    engine: EngineSettings | None = None
 
 
 def load_config(path: Path) -> Config:
-    with path.open("rb") as f:
-        raw = tomllib.load(f)
-    return _parse(raw)
+    # utf-8-sig drops the byte-order mark that Windows editors and PowerShell 5.1 often add.
+    raw = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    return _parse(raw, base_dir=path.parent)
 
 
-def _parse(raw: dict[str, Any]) -> Config:
+def _parse(raw: dict[str, Any], base_dir: Path) -> Config:
     proxy = raw.get("proxy", {})
     host = proxy.get("host", "127.0.0.1")
     if not _is_loopback(host):
         raise ValueError(f"proxy.host {host!r} is not a loopback address; LocalLLMax listens on localhost only")
 
     thinking = _parse_thinking(raw.get("thinking", {}))
-    upstreams = {name: Upstream(name=name, url=u["url"]) for name, u in raw.get("upstream", {}).items()}
+    upstreams = {
+        name: Upstream(name=name, url=u["url"], launch=_parse_launch(u.get("launch")))
+        for name, u in raw.get("upstream", {}).items()
+    }
     profiles = {
         name: _parse_profile(name, p, upstreams, thinking) for name, p in raw.get("profiles", {}).items()
     }
+    engine = raw.get("engine")
     return Config(
         proxy=ProxySettings(host=host, port=int(proxy.get("port", 4000))),
         upstreams=upstreams,
         profiles=profiles,
         thinking=thinking,
+        engine=EngineSettings(
+            llama_server=_resolve(engine["llama_server"], base_dir),
+            build=engine.get("build"),
+            log_dir=_resolve(engine.get("log_dir", "logs"), base_dir),
+        )
+        if engine
+        else None,
     )
+
+
+def _parse_launch(raw: dict[str, Any] | None) -> LaunchSettings | None:
+    if raw is None:
+        return None
+    fields = dict(raw)
+    fields["model"] = Path(fields["model"]).expanduser()
+    fields["extra_args"] = tuple(fields.get("extra_args", ()))
+    return LaunchSettings(**fields)
+
+
+def _resolve(path: str, base_dir: Path) -> Path:
+    """Relative paths in the config are relative to the config file, not the working directory."""
+    p = Path(path).expanduser()
+    return p if p.is_absolute() else base_dir / p
 
 
 def _parse_thinking(raw: dict[str, Any]) -> ThinkingSettings:

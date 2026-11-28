@@ -1,0 +1,49 @@
+# LocalLLMax
+
+A local, OpenAI-compatible endpoint that lets several harnesses (chat UIs, coding agents)
+hold long conversations with a local model whose working window is kept small. See
+[issue #1](https://github.com/Kevinwen1999/LocalLLMax/issues/1) for the spec,
+`GLOSSARY.md` for the vocabulary and `docs/adr/` for the decisions.
+
+## Setup (Windows)
+
+1. Python 3.12+ and the project:
+
+   ```powershell
+   py -3.13 -m venv .venv
+   .\.venv\Scripts\python -m pip install -e ".[dev]"
+   ```
+
+2. The pinned llama.cpp build. Use CUDA 12.4 unless your driver supports CUDA 13.5
+   (check with `nvidia-smi`):
+
+   ```powershell
+   mkdir tools\llama.cpp\b12835; cd tools\llama.cpp\b12835
+   gh release download b12835 --repo ggml-org/llama.cpp `
+     --pattern llama-b12835-bin-win-cuda-12.4-x64.zip --pattern cudart-llama-bin-win-cuda-12.4-x64.zip
+   Expand-Archive llama-b12835-bin-win-cuda-12.4-x64.zip .; Expand-Archive cudart-llama-bin-win-cuda-12.4-x64.zip .
+   ```
+
+3. Models, at the paths `localllmax.toml` names (LM Studio's model folder by default):
+   Qwen3.8-27B Q4_K_M (main), Qwen3.5-4B Q6_K (worker) and nomic-embed-text v1.5 Q8_0
+   (embeddings), all GGUF.
+
+4. Set `gpu` in each `[upstream.*.launch]` table to a substring of your GPU's name as
+   `nvidia-smi -L` prints it.
+
+## Run
+
+```powershell
+.\.venv\Scripts\python -m localllmax up      # all llama-servers, each pinned to its GPU, then the proxy
+.\.venv\Scripts\python -m localllmax serve   # only the proxy, when the servers are already running
+```
+
+Point a harness at `http://127.0.0.1:4000/v1` (any API key) and pick a model from
+`/v1/models`, e.g. `qwen3.8-passthrough`. Server logs go to `logs/`.
+
+## Test
+
+```powershell
+.\.venv\Scripts\python -m pytest -q
+.\.venv\Scripts\python -m mypy
+```

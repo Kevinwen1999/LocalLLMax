@@ -17,6 +17,14 @@ def test_proxy_refuses_to_listen_beyond_localhost(tmp_path: Path, host: str) -> 
         load_config(config_file)
 
 
+def test_config_saved_with_a_utf8_byte_order_mark_loads(tmp_path: Path) -> None:
+    # Windows PowerShell 5.1 and Notepad write UTF-8 with a BOM.
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_bytes(b"\xef\xbb\xbf" + BASE_CONFIG.encode())
+
+    assert "qwen3.8-passthrough" in load_config(config_file).profiles
+
+
 def test_profile_of_an_unknown_kind_is_refused(tmp_path: Path) -> None:
     config_file = tmp_path / "localllmax.toml"
     config_file.write_text(BASE_CONFIG.replace('kind = "passthrough"', 'kind = "managed"'))
