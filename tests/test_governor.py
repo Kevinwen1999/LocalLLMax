@@ -9,6 +9,7 @@ import pytest
 
 from tests.conftest import BASE_CONFIG, make_proxy
 from tests.fakes import FakeLlamaServer, parse_sse
+from tests.samples import BUDGET_MESSAGE, LOOPING, VARIED
 
 MESSAGES: list[dict[str, Any]] = [{"role": "user", "content": "Why is the sky blue?"}]
 
@@ -19,12 +20,6 @@ COMPLETION: dict[str, Any] = {
         {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Rayleigh scattering."}}
     ],
 }
-
-# A leading space and no trailing newline, so the forced message tokenizes the same as the
-# re-rendered history and the next turn stays cached (runtime eval, 2026-11-28).
-BUDGET_MESSAGE = (
-    " Considering the limited time by the user, I have to give the solution based on the thinking directly now."
-)
 
 
 async def test_profile_default_thinking_level_is_sent_as_a_reasoning_budget(
@@ -128,16 +123,6 @@ def reasoning_stream(reasoning: list[str], answer: str, completion_id: str) -> l
         chunk({"content": answer}),
         chunk({}, "stop"),
     ]
-
-
-LOOPING = ["Let me reconsider the problem again. "] * 15
-# Long enough (several thousand characters) to fill the loop detector's window, but never repeating.
-VARIED = [
-    f"Step {i}: consider how the {w} of light at {i * 7} nm shifts once it meets air molecule {i * 13}. "
-    for i, w in enumerate(
-        ["colour", "angle", "phase", "intensity", "spectrum", "path", "speed", "density", "scatter", "result"] * 6
-    )
-]
 
 
 async def test_looping_reasoning_triggers_one_stop_thinking_call_and_the_answer_still_arrives(

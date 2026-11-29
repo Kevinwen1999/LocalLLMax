@@ -39,7 +39,9 @@ hold long conversations with a local model whose working window is kept small. S
 ```
 
 Point a harness at `http://127.0.0.1:4000/v1` (any API key) and pick a model from
-`/v1/models`, e.g. `qwen3.8-passthrough`. Server logs go to `logs/`.
+`/v1/models`, e.g. `qwen3.8-passthrough`. Harnesses that speak only Anthropic's API (Claude
+Code style) use `http://127.0.0.1:4000` as their base URL and get `/v1/messages`, for
+passthrough profiles only. Server logs go to `logs/`.
 
 ## Test
 

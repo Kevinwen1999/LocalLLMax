@@ -32,6 +32,8 @@ class FakeLlamaServer:
     """A fake llama-server that plays back scripted replies in order."""
 
     requests: list[dict[str, Any]] = field(default_factory=list)
+    # The endpoint each request went to, in the same order.
+    paths: list[str] = field(default_factory=list)
     control_calls: list[dict[str, Any]] = field(default_factory=list)
     control_status: int = 200
     max_in_flight: int = 0
@@ -47,7 +49,8 @@ class FakeLlamaServer:
     def app(self) -> Starlette:
         return Starlette(
             routes=[
-                Route("/v1/chat/completions", self._chat, methods=["POST"]),
+                Route("/v1/chat/completions", self._generate, methods=["POST"]),
+                Route("/v1/messages", self._generate, methods=["POST"]),
                 Route("/v1/chat/completions/control", self._control, methods=["POST"]),
             ]
         )
@@ -56,14 +59,16 @@ class FakeLlamaServer:
         self.control_calls.append(await request.json())
         return JSONResponse({"success": self.control_status == 200}, status_code=self.control_status)
 
-    async def _chat(self, request: Request) -> Response:
+    async def _generate(self, request: Request) -> Response:
         self.requests.append(await request.json())
+        self.paths.append(request.url.path)
         if not self._replies:
             return JSONResponse({"error": {"message": "fake: no reply scripted"}}, status_code=500)
         reply = self._replies.pop(0)
         if reply.stream_events is not None:
             return StreamingResponse(
-                self._stream(reply.stream_events, reply.delay), media_type="text/event-stream"
+                self._stream(reply.stream_events, reply.delay, done=request.url.path == "/v1/chat/completions"),
+                media_type="text/event-stream",
             )
         with self._generating():
             await asyncio.sleep(reply.delay)
@@ -79,25 +84,29 @@ class FakeLlamaServer:
         finally:
             self._in_flight -= 1
 
-    async def _stream(self, events: list[dict[str, Any]], delay: float) -> AsyncIterator[bytes]:
+    async def _stream(self, events: list[dict[str, Any]], delay: float, *, done: bool) -> AsyncIterator[bytes]:
+        # Chat Completions streams end with a literal [DONE]; Anthropic Messages streams don't.
         with self._generating():
             for event in events:
                 await asyncio.sleep(delay)
                 yield sse(event)
-            yield b"data: [DONE]\n\n"
+            if done:
+                yield b"data: [DONE]\n\n"
 
 
 def sse(event: dict[str, Any]) -> bytes:
-    return f"data: {json.dumps(event)}\n\n".encode()
+    # Anthropic-format events name themselves in an `event:` line, as llama-server sends them.
+    name = f"event: {event['type']}\n" if "type" in event else ""
+    return f"{name}data: {json.dumps(event)}\n\n".encode()
 
 
 def parse_sse(raw: bytes) -> list[dict[str, Any] | str]:
     """Split an SSE body into decoded JSON events, keeping the literal `[DONE]`."""
     out: list[dict[str, Any] | str] = []
     for block in raw.decode().split("\n\n"):
-        block = block.strip()
-        if not block.startswith("data: "):
+        data_lines = [line for line in block.strip().splitlines() if line.startswith("data: ")]
+        if not data_lines:
             continue
-        data = block[len("data: "):]
+        data = data_lines[0][len("data: "):]
         out.append(data if data == "[DONE]" else json.loads(data))
     return out

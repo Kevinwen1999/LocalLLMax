@@ -6,19 +6,9 @@ import httpx
 import pytest
 
 from tests.fakes import FakeLlamaServer
+from tests.samples import ENGINE_OVERFLOW
 
 MESSAGES: list[dict[str, Any]] = [{"role": "user", "content": "Here are all my files: ..."}]
-
-# What llama-server b12835 returns when the prompt doesn't fit (captured from the real server).
-ENGINE_OVERFLOW: dict[str, Any] = {
-    "error": {
-        "code": 400,
-        "message": "request (70120 tokens) exceeds the available context size (65536 tokens), try increasing it",
-        "type": "exceed_context_size_error",
-        "n_prompt_tokens": 70120,
-        "n_ctx": 65536,
-    }
-}
 
 
 @pytest.mark.parametrize("stream", [False, True])

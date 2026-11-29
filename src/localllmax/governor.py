@@ -13,6 +13,7 @@ from localllmax.config import (
     Profile,
     ThinkingSettings,
 )
+from localllmax.replies import completion_id, streamed_reasoning, whole_reasoning
 
 log = logging.getLogger("localllmax.governor")
 
@@ -50,37 +51,50 @@ class PreparedRequest:
         return self.budget_tokens > 0
 
 
-def resolve_level(profile: Profile, body: dict[str, Any]) -> str:
-    reasoning_effort = body.get("reasoning_effort")
-    if reasoning_effort is None:
-        return profile.default_thinking_level
-    if reasoning_effort not in REASONING_EFFORT_TO_LEVEL:
-        raise InvalidRequest(
-            "reasoning_effort",
-            f"Unknown reasoning_effort {reasoning_effort!r}. Valid values: {', '.join(REASONING_EFFORT_TO_LEVEL)}.",
+# The values a harness may send in Anthropic's `output_config.effort`, mapped to thinking levels.
+ANTHROPIC_EFFORT_TO_LEVEL: dict[str, str] = {"low": "low", "medium": "medium", "high": "high", "max": "high"}
+
+# llama-server's Messages endpoint copies only these fields from the top level of a request;
+# any other engine field must travel under `extra_params`, or it is silently dropped.
+MESSAGES_TOP_LEVEL_FIELDS = frozenset({"temperature", "top_p", "top_k", "stream", "chat_template_kwargs", "id_slot"})
+
+
+def _level_from(value: Any, param: str, levels: dict[str, str]) -> str:
+    if value not in levels:
+        raise InvalidRequest(param, f"Unknown {param} {value!r}. Valid values: {', '.join(levels)}.")
+    return levels[value]
+
+
+@dataclass(frozen=True)
+class _EngineFields:
+    """What the governor adds to a request, whichever API it arrives in."""
+
+    budget_tokens: int
+    # Sampler defaults for the thinking level: they fill gaps, and the harness's values win.
+    defaults: dict[str, Any]
+    # How the thinking level is told to the engine: these win over the harness's values.
+    thinking: dict[str, Any]
+
+    def split(self, top_level: frozenset[str]) -> tuple[_EngineFields, _EngineFields]:
+        """These fields as (the ones named in `top_level`, the rest)."""
+
+        def part(fields: dict[str, Any], keep: bool) -> dict[str, Any]:
+            return {k: v for k, v in fields.items() if (k in top_level) == keep}
+
+        return (
+            _EngineFields(self.budget_tokens, part(self.defaults, True), part(self.thinking, True)),
+            _EngineFields(self.budget_tokens, part(self.defaults, False), part(self.thinking, False)),
         )
-    return REASONING_EFFORT_TO_LEVEL[reasoning_effort]
+
+    def apply(self, fields: dict[str, Any]) -> dict[str, Any]:
+        # A harness value of null counts as unset, so it can't erase a default such as `min_p: 0`.
+        kept = {k: v for k, v in fields.items() if not (k in self.defaults and v is None)}
+        return {**self.defaults, **kept, **self.thinking}
 
 
-def prepare_request(profile: Profile, thinking: ThinkingSettings, body: dict[str, Any]) -> PreparedRequest:
-    """The harness's request as the engine should see it.
-
-    Sampler defaults for the thinking level fill gaps (a harness value of null counts as
-    unset, so it can't erase a default such as `min_p: 0`). The thinking level travels as a
-    reasoning budget, or as `enable_thinking: false` when off. `reasoning_effort` is consumed
-    here, not forwarded: the Qwen3.8 template rejects most values and writes the rest into
-    the system message, which would force a full reprocess whenever it changed (ADR 0002).
-    The model name maps to the engine's. Nothing else changes.
-    """
-    level = resolve_level(profile, body)
+def _engine_fields(profile: Profile, thinking: ThinkingSettings, level: str, body: dict[str, Any]) -> _EngineFields:
     budget = thinking.levels[level]
     sampling = {**(QWEN_THINKING_SAMPLING if budget else QWEN_NON_THINKING_SAMPLING), **profile.sampling_overrides}
-    harness = {
-        k: v
-        for k, v in body.items()
-        if k != "reasoning_effort" and not (k in sampling and v is None)
-    }
-
     thinking_fields: dict[str, Any]
     if budget:
         thinking_fields = {"reasoning_budget_tokens": budget, "reasoning_budget_message": thinking.budget_message}
@@ -92,13 +106,70 @@ def prepare_request(profile: Profile, thinking: ThinkingSettings, body: dict[str
         thinking_fields = {
             "chat_template_kwargs": {**(body.get("chat_template_kwargs") or {}), "enable_thinking": False}
         }
-        harness.pop("chat_template_kwargs", None)
+    return _EngineFields(budget, sampling, thinking_fields)
 
-    return PreparedRequest(
-        body={**sampling, **harness, **thinking_fields, "model": profile.upstream_model},
-        level=level,
-        budget_tokens=budget,
+
+def prepare_request(profile: Profile, thinking: ThinkingSettings, body: dict[str, Any]) -> PreparedRequest:
+    """A Chat Completions request as the engine should see it.
+
+    Sampler defaults for the thinking level fill gaps. The thinking level travels as a
+    reasoning budget, or as `enable_thinking: false` when off. `reasoning_effort` is consumed
+    here, not forwarded: the Qwen3.8 template rejects most values and writes the rest into
+    the system message, which would force a full reprocess whenever it changed (ADR 0002).
+    The model name maps to the engine's. Nothing else changes.
+    """
+    effort = body.get("reasoning_effort")
+    level = (
+        profile.default_thinking_level
+        if effort is None
+        else _level_from(effort, "reasoning_effort", REASONING_EFFORT_TO_LEVEL)
     )
+    fields = _engine_fields(profile, thinking, level, body)
+    harness = {k: v for k, v in body.items() if k != "reasoning_effort"}
+    return PreparedRequest(
+        body={**fields.apply(harness), "model": profile.upstream_model},
+        level=level,
+        budget_tokens=fields.budget_tokens,
+    )
+
+
+def prepare_messages_request(profile: Profile, thinking: ThinkingSettings, body: dict[str, Any]) -> PreparedRequest:
+    """An Anthropic Messages request as llama-server's Messages endpoint should see it.
+
+    The same governor fields as Chat Completions, placed where that endpoint reads them:
+    at the top level if it copies them from there, otherwise under `extra_params`. The
+    harness picks a thinking level with `reasoning_effort`, `thinking: {"type": "disabled"}`
+    or `output_config.effort`, in that order of precedence. All three are consumed: the engine
+    would turn them into its own budget or `reasoning_effort`, bypassing the governor.
+    """
+    level = _messages_level(profile, body)
+    top_level, extra = _engine_fields(profile, thinking, level, body).split(MESSAGES_TOP_LEVEL_FIELDS)
+    harness = {k: v for k, v in body.items() if k not in ("reasoning_effort", "thinking")}
+    output_config = harness.pop("output_config", None)
+    if isinstance(output_config, dict) and (rest := {k: v for k, v in output_config.items() if k != "effort"}):
+        harness["output_config"] = rest
+    harness_extra = harness.get("extra_params")
+    return PreparedRequest(
+        body={
+            **top_level.apply(harness),
+            "extra_params": extra.apply(harness_extra if isinstance(harness_extra, dict) else {}),
+            "model": profile.upstream_model,
+        },
+        level=level,
+        budget_tokens=top_level.budget_tokens,
+    )
+
+
+def _messages_level(profile: Profile, body: dict[str, Any]) -> str:
+    if (effort := body.get("reasoning_effort")) is not None:
+        return _level_from(effort, "reasoning_effort", REASONING_EFFORT_TO_LEVEL)
+    thinking_param = body.get("thinking")
+    if isinstance(thinking_param, dict) and thinking_param.get("type") == "disabled":
+        return "off"
+    output_config = body.get("output_config")
+    if isinstance(output_config, dict) and (effort := output_config.get("effort")) is not None:
+        return _level_from(effort, "output_config.effort", ANTHROPIC_EFFORT_TO_LEVEL)
+    return profile.default_thinking_level
 
 
 class ThinkingWatcher:
@@ -118,9 +189,8 @@ class ThinkingWatcher:
     def observe(self, event: dict[str, Any]) -> bool:
         """Take one streamed event; True the first time the reasoning is seen looping."""
         self._note_id(event)
-        delta = _first_choice(event).get("delta")
-        reasoning = delta.get("reasoning_content") if isinstance(delta, dict) else None
-        if not isinstance(reasoning, str) or not reasoning:
+        reasoning = streamed_reasoning(event)
+        if not reasoning:
             return False
         self._add_reasoning(reasoning)
         if self._loop_ended or not self._looping():
@@ -132,13 +202,12 @@ class ThinkingWatcher:
     def observe_completion(self, payload: dict[str, Any]) -> None:
         """Take a whole non-streamed reply. Only the budget can be noticed: it's too late to end a loop."""
         self._note_id(payload)
-        message = _first_choice(payload).get("message")
-        if isinstance(message, dict) and isinstance(message.get("reasoning_content"), str):
-            self._add_reasoning(message["reasoning_content"])
+        if reasoning := whole_reasoning(payload):
+            self._add_reasoning(reasoning)
 
     def _note_id(self, payload: dict[str, Any]) -> None:
-        if self.completion_id is None and isinstance(payload.get("id"), str):
-            self.completion_id = payload["id"]
+        if self.completion_id is None:
+            self.completion_id = completion_id(payload)
 
     def _add_reasoning(self, text: str) -> None:
         self._reasoning_chars += len(text)
@@ -169,9 +238,3 @@ class ThinkingWatcher:
             self._reasoning_chars,
         )
 
-
-def _first_choice(payload: dict[str, Any]) -> dict[str, Any]:
-    choices = payload.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-        return choices[0]
-    return {}
