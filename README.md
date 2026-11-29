@@ -110,3 +110,32 @@ in `[upstream.main.launch]`, restarting `up` in between. Each report records whi
 was configured and whether drafting was active.
 
 Reports go to `evals/reports/`; findings are written up in `docs/research/`.
+
+## Recall eval (real hardware)
+
+How much of a long conversation the model still knows after compaction. It replays scripted
+coding and research conversations that plant facts early, push them through several
+compactions with long pastes, change one and retract another, and then ask about each one.
+It also runs a LongMemEval subset through the managed profile. The main model grades every
+answer with LongMemEval's judge prompts. The report gives recall per profile, per fact type
+and per number of compactions, beside time to first token and cache-hit %, and lists every
+miss with the question and the answer given.
+
+LongMemEval's data (277 MB, MIT licence) goes in `data/longmemeval/`:
+
+```powershell
+curl -L -o data/longmemeval/longmemeval_s_cleaned.json `
+  https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json
+```
+
+With `up` running (and the same `--config` as `up`):
+
+```powershell
+.\.venv\Scripts\python -m evals.recall                          # every profile, plus 6 LongMemEval questions
+.\.venv\Scripts\python -m evals.recall --longmemeval 0 --profiles qwen3.8-managed   # planted facts only
+.\.venv\Scripts\python -m evals.recall --skip-planted --longmemeval 30              # a bigger LongMemEval subset
+```
+
+Each LongMemEval question feeds about 125K tokens of chat history through compaction, which
+takes several minutes. The eval's conversations are stored like any others, so point `up` at a
+config with its own `[store] path` to keep them out of your own.
