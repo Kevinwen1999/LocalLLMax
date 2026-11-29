@@ -57,4 +57,8 @@ With `up` running:
 .\.venv\Scripts\python -m evals.runtime --only-long --long-runs 20   # just decode speed and the MTP garbage check
 ```
 
+To compare decode speed with and without MTP, run the eval once with each `mtp` setting
+in `[upstream.main.launch]`, restarting `up` in between. Each report records which setting
+was configured and whether drafting was active.
+
 Reports go to `evals/reports/`; findings are written up in `docs/research/`.

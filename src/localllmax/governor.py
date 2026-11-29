@@ -16,6 +16,10 @@ from localllmax.config import (
 
 log = logging.getLogger("localllmax.governor")
 
+# How each intervention is logged; the runtime eval finds them by these words and the completion id.
+LOOP_ENDED_LOG = "thinking loop detected; ending thinking"
+BUDGET_REACHED_LOG = "thinking budget reached"
+
 # The values a harness may send in OpenAI's `reasoning_effort` field, mapped to thinking levels.
 REASONING_EFFORT_TO_LEVEL: dict[str, str] = {
     "none": "off",
@@ -122,7 +126,7 @@ class ThinkingWatcher:
         if self._loop_ended or not self._looping():
             return False
         self._loop_ended = True
-        self._log_intervention("thinking loop detected; ending thinking")
+        self._log_intervention(LOOP_ENDED_LOG)
         return True
 
     def observe_completion(self, payload: dict[str, Any]) -> None:
@@ -144,7 +148,7 @@ class ThinkingWatcher:
         marker = self._settings.budget_message.strip()
         if not (self._budget_reported or self._loop_ended) and marker and marker in self._window:
             self._budget_reported = True
-            self._log_intervention("thinking budget reached")
+            self._log_intervention(BUDGET_REACHED_LOG)
 
     def _looping(self) -> bool:
         detector = self._settings.loop_detector

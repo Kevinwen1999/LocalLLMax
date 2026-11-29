@@ -108,7 +108,6 @@ class EngineSettings:
     llama_server: Path
     # The build the config was written for; the startup command warns on a mismatch.
     build: str | None
-    log_dir: Path
 
 
 @dataclass(frozen=True)
@@ -132,6 +131,12 @@ class Config:
     profiles: dict[str, Profile]
     thinking: ThinkingSettings
     engine: EngineSettings | None = None
+    # Where the proxy and each llama-server write their logs.
+    log_dir: Path = Path("logs")
+
+    def log_file(self, name: str) -> Path:
+        """The log of the proxy ("proxy") or of one llama-server (its upstream name)."""
+        return self.log_dir / f"{name}.log"
 
 
 def load_config(path: Path) -> Config:
@@ -163,10 +168,10 @@ def _parse(raw: dict[str, Any], base_dir: Path) -> Config:
         engine=EngineSettings(
             llama_server=_resolve(engine["llama_server"], base_dir),
             build=engine.get("build"),
-            log_dir=_resolve(engine.get("log_dir", "logs"), base_dir),
         )
         if engine
         else None,
+        log_dir=_resolve((engine or {}).get("log_dir", "logs"), base_dir),
     )
 
 
@@ -188,7 +193,8 @@ def _resolve(path: str, base_dir: Path) -> Path:
 def _parse_thinking(raw: dict[str, Any]) -> ThinkingSettings:
     return ThinkingSettings(
         levels={**DEFAULT_THINKING_LEVELS, **raw.get("levels", {})},
-        # Trailing whitespace would break cache reuse on the next turn (see DEFAULT_BUDGET_MESSAGE).
+        # Trailing whitespace always breaks cache reuse on the next turn (see DEFAULT_BUDGET_MESSAGE),
+        # so it is dropped. The leading edge is left alone: a single space is what keeps the cache.
         budget_message=raw.get("budget_message", DEFAULT_BUDGET_MESSAGE).rstrip(),
         loop_detector=LoopDetectorSettings(**raw.get("loop_detector", {})),
     )

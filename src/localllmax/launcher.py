@@ -187,14 +187,14 @@ class _KillOnCloseJob:
             log.warning("could not tie pid %d to the launcher; it may outlive a hard kill", proc.pid)
 
 
-def _watch(procs: dict[str, subprocess.Popen[bytes]], log_dir: Path, stop: threading.Event) -> None:
+def _watch(procs: dict[str, subprocess.Popen[bytes]], config: Config, stop: threading.Event) -> None:
     """Report any server that dies after startup, so the proxy isn't silently left without it."""
     reported: set[str] = set()
     while not stop.wait(5):
         for name, proc in procs.items():
             if name not in reported and proc.poll() is not None:
                 reported.add(name)
-                log.error("%s exited with code %s; see %s", name, proc.returncode, log_dir / f"{name}.log")
+                log.error("%s exited with code %s; see %s", name, proc.returncode, config.log_file(name))
 
 
 @contextmanager
@@ -205,7 +205,7 @@ def engines_running(config: Config) -> Iterator[None]:
     if engine is None:
         raise RuntimeError("the config has no [engine] section, so there is no llama-server to start")
     check_build(engine)
-    engine.log_dir.mkdir(parents=True, exist_ok=True)
+    config.log_dir.mkdir(parents=True, exist_ok=True)
     uuids = gpu_uuids()
     job = _KillOnCloseJob()
     procs: dict[str, subprocess.Popen[bytes]] = {}
@@ -219,7 +219,7 @@ def engines_running(config: Config) -> Iterator[None]:
             ensure_port_free(upstream.name, address)
             uuid = find_gpu(launch.gpu, uuids)
             env = {**os.environ, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": uuid}
-            log_file = engine.log_dir / f"{upstream.name}.log"
+            log_file = config.log_file(upstream.name)
             cmd = server_command(engine, launch.alias or upstream.name, address, launch)
             log.info("starting %s on %s: %s", upstream.name, launch.gpu, " ".join(cmd))
             with log_file.open("wb") as out:
@@ -229,7 +229,7 @@ def engines_running(config: Config) -> Iterator[None]:
             started = time.monotonic()
             wait_ready(upstream.name, upstream.url, proc, log_file)
             log.info("%s ready at %s after %.0fs", upstream.name, upstream.url, time.monotonic() - started)
-        threading.Thread(target=_watch, args=(procs, engine.log_dir, stop_watching), daemon=True).start()
+        threading.Thread(target=_watch, args=(procs, config, stop_watching), daemon=True).start()
         yield
     finally:
         stop_watching.set()
