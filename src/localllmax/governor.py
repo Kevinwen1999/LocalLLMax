@@ -59,6 +59,12 @@ ANTHROPIC_EFFORT_TO_LEVEL: dict[str, str] = {"low": "low", "medium": "medium", "
 MESSAGES_TOP_LEVEL_FIELDS = frozenset({"temperature", "top_p", "top_k", "stream", "chat_template_kwargs", "id_slot"})
 
 
+def _reasoning_effort_level(body: dict[str, Any]) -> str | None:
+    """The thinking level the harness asks for in `reasoning_effort`, or None if it doesn't."""
+    effort = body.get("reasoning_effort")
+    return None if effort is None else _level_from(effort, "reasoning_effort", REASONING_EFFORT_TO_LEVEL)
+
+
 def _level_from(value: Any, param: str, levels: dict[str, str]) -> str:
     if value not in levels:
         raise InvalidRequest(param, f"Unknown {param} {value!r}. Valid values: {', '.join(levels)}.")
@@ -73,7 +79,7 @@ class _EngineFields:
     # Sampler defaults for the thinking level: they fill gaps, and the harness's values win.
     defaults: dict[str, Any]
     # How the thinking level is told to the engine: these win over the harness's values.
-    thinking: dict[str, Any]
+    thinking_fields: dict[str, Any]
 
     def split(self, top_level: frozenset[str]) -> tuple[_EngineFields, _EngineFields]:
         """These fields as (the ones named in `top_level`, the rest)."""
@@ -82,14 +88,14 @@ class _EngineFields:
             return {k: v for k, v in fields.items() if (k in top_level) == keep}
 
         return (
-            _EngineFields(self.budget_tokens, part(self.defaults, True), part(self.thinking, True)),
-            _EngineFields(self.budget_tokens, part(self.defaults, False), part(self.thinking, False)),
+            _EngineFields(self.budget_tokens, part(self.defaults, True), part(self.thinking_fields, True)),
+            _EngineFields(self.budget_tokens, part(self.defaults, False), part(self.thinking_fields, False)),
         )
 
     def apply(self, fields: dict[str, Any]) -> dict[str, Any]:
         # A harness value of null counts as unset, so it can't erase a default such as `min_p: 0`.
         kept = {k: v for k, v in fields.items() if not (k in self.defaults and v is None)}
-        return {**self.defaults, **kept, **self.thinking}
+        return {**self.defaults, **kept, **self.thinking_fields}
 
 
 def _engine_fields(profile: Profile, thinking: ThinkingSettings, level: str, body: dict[str, Any]) -> _EngineFields:
@@ -118,12 +124,7 @@ def prepare_request(profile: Profile, thinking: ThinkingSettings, body: dict[str
     the system message, which would force a full reprocess whenever it changed (ADR 0002).
     The model name maps to the engine's. Nothing else changes.
     """
-    effort = body.get("reasoning_effort")
-    level = (
-        profile.default_thinking_level
-        if effort is None
-        else _level_from(effort, "reasoning_effort", REASONING_EFFORT_TO_LEVEL)
-    )
+    level = _reasoning_effort_level(body) or profile.default_thinking_level
     fields = _engine_fields(profile, thinking, level, body)
     harness = {k: v for k, v in body.items() if k != "reasoning_effort"}
     return PreparedRequest(
@@ -138,11 +139,12 @@ def prepare_messages_request(profile: Profile, thinking: ThinkingSettings, body:
 
     The same governor fields as Chat Completions, placed where that endpoint reads them:
     at the top level if it copies them from there, otherwise under `extra_params`. The
-    harness picks a thinking level with `reasoning_effort`, `thinking: {"type": "disabled"}`
-    or `output_config.effort`, in that order of precedence. All three are consumed: the engine
-    would turn them into its own budget or `reasoning_effort`, bypassing the governor.
+    harness picks a thinking level with `reasoning_effort`, then `thinking` (disabled is off;
+    an enabled budget picks the smallest level that covers it), then `output_config.effort`.
+    All three are consumed: the engine would turn them into its own budget or
+    `reasoning_effort`, bypassing the governor.
     """
-    level = _messages_level(profile, body)
+    level = _messages_level(profile, thinking, body)
     top_level, extra = _engine_fields(profile, thinking, level, body).split(MESSAGES_TOP_LEVEL_FIELDS)
     harness = {k: v for k, v in body.items() if k not in ("reasoning_effort", "thinking")}
     output_config = harness.pop("output_config", None)
@@ -160,16 +162,31 @@ def prepare_messages_request(profile: Profile, thinking: ThinkingSettings, body:
     )
 
 
-def _messages_level(profile: Profile, body: dict[str, Any]) -> str:
-    if (effort := body.get("reasoning_effort")) is not None:
-        return _level_from(effort, "reasoning_effort", REASONING_EFFORT_TO_LEVEL)
+def _messages_level(profile: Profile, thinking: ThinkingSettings, body: dict[str, Any]) -> str:
+    if level := _reasoning_effort_level(body):
+        return level
     thinking_param = body.get("thinking")
-    if isinstance(thinking_param, dict) and thinking_param.get("type") == "disabled":
-        return "off"
+    if isinstance(thinking_param, dict):
+        if thinking_param.get("type") == "disabled":
+            return "off"
+        if (budget := thinking_param.get("budget_tokens")) is not None:
+            return _level_for_budget(thinking, budget)
     output_config = body.get("output_config")
     if isinstance(output_config, dict) and (effort := output_config.get("effort")) is not None:
         return _level_from(effort, "output_config.effort", ANTHROPIC_EFFORT_TO_LEVEL)
     return profile.default_thinking_level
+
+
+def _level_for_budget(thinking: ThinkingSettings, budget: Any) -> str:
+    """The smallest thinking level whose budget covers the harness's, or the largest level.
+    The governor keeps its own budgets, so a harness can't ask for unbounded thinking."""
+    if not isinstance(budget, int) or isinstance(budget, bool) or budget < 1:
+        raise InvalidRequest("thinking.budget_tokens", f"thinking.budget_tokens must be a positive integer, not {budget!r}.")
+    thinking_levels = sorted(((tokens, name) for name, tokens in thinking.levels.items() if tokens > 0))
+    for tokens, name in thinking_levels:
+        if tokens >= budget:
+            return name
+    return thinking_levels[-1][1]
 
 
 class ThinkingWatcher:

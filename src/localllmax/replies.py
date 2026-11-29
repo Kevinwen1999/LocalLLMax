@@ -12,9 +12,23 @@ from typing import Any
 
 def completion_id(payload: dict[str, Any]) -> str | None:
     """The engine's id for the completion, which its control endpoint looks generations up by."""
-    message = payload.get("message") if payload.get("type") == "message_start" else payload
-    found = message.get("id") if isinstance(message, dict) else None
+    found = _message(payload).get("id")
     return found if isinstance(found, str) else None
+
+
+def reported_usage(payload: dict[str, Any]) -> dict[str, Any]:
+    """The token counts this payload reports, or {}. A Messages stream reports them in pieces
+    (`message_start`, then `message_delta`), so callers merge what each event returns."""
+    usage = _message(payload).get("usage")
+    return usage if isinstance(usage, dict) else {}
+
+
+def _message(payload: dict[str, Any]) -> dict[str, Any]:
+    """The reply itself: a Messages stream wraps it in `message_start`; everything else is flat."""
+    if payload.get("type") == "message_start":
+        message = payload.get("message")
+        return message if isinstance(message, dict) else {}
+    return payload
 
 
 def streamed_reasoning(event: dict[str, Any]) -> str:

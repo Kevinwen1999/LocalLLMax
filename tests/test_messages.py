@@ -10,9 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
-from localllmax.app import create_app
-from localllmax.config import load_config
-from tests.conftest import BASE_CONFIG, make_proxy
+from tests.conftest import load_test_config, make_proxy
 from tests.fakes import FakeLlamaServer, sse
 from tests.samples import BUDGET_MESSAGE, ENGINE_OVERFLOW, LOOPING, VARIED
 
@@ -27,8 +25,9 @@ MESSAGE: dict[str, Any] = {
     "content": [
         {"type": "thinking", "thinking": "Short wavelengths scatter more.", "signature": ""},
         {"type": "text", "text": "Rayleigh scattering."},
+        {"type": "tool_use", "id": "call_2", "name": "search", "input": {"query": "Rayleigh"}},
     ],
-    "stop_reason": "end_turn",
+    "stop_reason": "tool_use",
     "stop_sequence": None,
     "usage": {"cache_read_input_tokens": 0, "input_tokens": 12, "output_tokens": 9},
 }
@@ -188,7 +187,7 @@ async def test_sampler_values_set_by_the_harness_override_defaults(
         ({"reasoning_effort": "high", "output_config": {"effort": "low"}}, 12288),
     ],
 )
-async def test_harness_effort_overrides_the_profile_level(
+async def test_harness_thinking_level_overrides_the_profile_default(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, override: dict[str, Any], budget: int
 ) -> None:
     engine.reply_json(MESSAGE)
@@ -229,7 +228,14 @@ async def test_thinking_disabled_turns_thinking_off_with_non_thinking_samplers(
     assert sent["output_config"] == {"format": {"type": "json_schema"}}
 
 
-async def test_thinking_enabled_keeps_the_profile_level(proxy: httpx.AsyncClient, engine: FakeLlamaServer) -> None:
+@pytest.mark.parametrize(
+    ("requested", "budget"),
+    # The smallest level (low 1024, medium 4096, high 12288) that covers the request, capped at high.
+    [(500, 1024), (1024, 1024), (2000, 4096), (31999, 12288)],
+)
+async def test_a_thinking_budget_picks_the_smallest_level_that_covers_it(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, requested: int, budget: int
+) -> None:
     engine.reply_json(MESSAGE)
 
     await proxy.post(
@@ -238,12 +244,13 @@ async def test_thinking_enabled_keeps_the_profile_level(proxy: httpx.AsyncClient
             "model": "qwen3.8-passthrough",
             "max_tokens": 64,
             "messages": MESSAGES,
-            "thinking": {"type": "enabled", "budget_tokens": 31999},
+            "thinking": {"type": "enabled", "budget_tokens": requested},
+            "output_config": {"effort": "low"},  # the more specific budget wins
         },
     )
 
     [sent] = engine.requests
-    assert sent["extra_params"]["reasoning_budget_tokens"] == 4096
+    assert sent["extra_params"]["reasoning_budget_tokens"] == budget
     assert "thinking" not in sent
 
 
@@ -354,16 +361,12 @@ async def test_unreachable_engine_gets_an_anthropic_api_error(tmp_path: Path) ->
 
 
 async def test_a_managed_profile_is_not_offered_on_messages(tmp_path: Path, engine: FakeLlamaServer) -> None:
-    config_file = tmp_path / "localllmax.toml"
-    config_file.write_text(BASE_CONFIG)
-    config = load_config(config_file)
+    config = load_test_config(tmp_path)
     passthrough = config.profiles["qwen3.8-passthrough"]
     # Managed profiles arrive with their own ticket; built directly here to check the boundary.
     managed = replace(passthrough, name="qwen3.8-managed", kind="managed")  # type: ignore[arg-type]
     config = replace(config, profiles={**config.profiles, "qwen3.8-managed": managed})
-    app = create_app(config, upstream_transport=httpx.ASGITransport(app=engine.app()))
-
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as proxy:
+    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=config) as proxy:
         response = await proxy.post(
             "/v1/messages", json={"model": "qwen3.8-managed", "max_tokens": 64, "messages": MESSAGES}
         )
@@ -394,3 +397,21 @@ async def test_token_counts_are_logged_for_streamed_and_whole_messages(
     # Anthropic's input_tokens excludes cache reads, so the prompt is the two together.
     assert "completion=m-s prompt_tokens=320 cached_tokens=300 processed_tokens=20 completion_tokens=42" in streamed
     assert "completion=m-w prompt_tokens=512 cached_tokens=500 processed_tokens=12 completion_tokens=9" in whole
+
+
+async def test_an_invalid_thinking_budget_gets_an_anthropic_invalid_request_error(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer
+) -> None:
+    response = await proxy.post(
+        "/v1/messages",
+        json={
+            "model": "qwen3.8-passthrough",
+            "max_tokens": 64,
+            "messages": MESSAGES,
+            "thinking": {"type": "enabled", "budget_tokens": "lots"},
+        },
+    )
+
+    assert response.status_code == 400
+    assert "thinking.budget_tokens" in response.json()["error"]["message"]
+    assert engine.requests == []

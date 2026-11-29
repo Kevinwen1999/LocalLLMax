@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from localllmax.app import create_app
-from localllmax.config import load_config
+from localllmax.config import Config, load_config
 from tests.fakes import FakeLlamaServer
 
 BASE_CONFIG = """
@@ -26,13 +26,21 @@ upstream_model = "qwen3.8-27b"
 
 
 def make_proxy(
-    tmp_path: Path, upstream_transport: httpx.AsyncBaseTransport, *, config: str = BASE_CONFIG
+    tmp_path: Path, upstream_transport: httpx.AsyncBaseTransport, *, config: str | Config = BASE_CONFIG
 ) -> httpx.AsyncClient:
-    """An HTTP client for a proxy configured with `config`, forwarding through `upstream_transport`."""
+    """An HTTP client for a proxy configured with `config` (TOML text, or a Config built in the
+    test), forwarding through `upstream_transport`."""
+    app = create_app(
+        config if isinstance(config, Config) else load_test_config(tmp_path, config),
+        upstream_transport=upstream_transport,
+    )
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test")
+
+
+def load_test_config(tmp_path: Path, config: str = BASE_CONFIG) -> Config:
     config_file = tmp_path / "localllmax.toml"
     config_file.write_text(config)
-    app = create_app(load_config(config_file), upstream_transport=upstream_transport)
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test")
+    return load_config(config_file)
 
 
 @pytest.fixture

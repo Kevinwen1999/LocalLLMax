@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from localllmax.replies import completion_id
+from localllmax.replies import completion_id, reported_usage
 
 log = logging.getLogger("localllmax.usage")
 
@@ -31,10 +31,7 @@ class UsageWatcher:
     def observe(self, payload: dict[str, Any]) -> None:
         if self._completion_id is None:
             self._completion_id = completion_id(payload)
-        message = payload.get("message") if payload.get("type") == "message_start" else None
-        for usage in (payload.get("usage"), message.get("usage") if isinstance(message, dict) else None):
-            if isinstance(usage, dict):
-                self._usage.update(usage)
+        self._usage.update(reported_usage(payload))
         if isinstance(payload.get("timings"), dict):
             self._timings = payload["timings"]
 

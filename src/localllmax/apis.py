@@ -65,6 +65,9 @@ class Api:
     # Managed profiles build their own prompts and are served on Chat Completions only.
     passthrough_only: bool
 
+    def offers(self, profile: Profile) -> bool:
+        return profile.kind == "passthrough" or not self.passthrough_only
+
 
 CHAT_COMPLETIONS = Api(
     name="Chat Completions",
@@ -78,7 +81,7 @@ CHAT_COMPLETIONS = Api(
     passthrough_only=False,
 )
 
-MESSAGES = Api(
+ANTHROPIC_MESSAGES = Api(
     name="Messages",
     path="/v1/messages",
     prepare=prepare_messages_request,

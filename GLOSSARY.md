@@ -1,6 +1,6 @@
 # LocalLLMax
 
-A shared, OpenAI-compatible endpoint that lets several harnesses hold long coding and research conversations with a local model whose working window is kept small.
+A shared endpoint, compatible with OpenAI's and Anthropic's APIs, that lets several harnesses hold long coding and research conversations with a local model whose working window is kept small.
 
 ## Language
 
@@ -54,7 +54,7 @@ _Avoid_: checkpoint (that word means the inference engine's cache checkpoints), 
 
 **Thinking level**:
 How much the model may reason before answering: off, or a named budget such as low, medium or high. Each profile sets a default, and a harness may override it.
-_Avoid_: reasoning mode, effort (except when naming the harness's `reasoning_effort` field)
+_Avoid_: reasoning mode, effort (except when naming a harness field: `reasoning_effort`, `output_config.effort`)
 
 **Reasoning budget**:
 The most thinking tokens a thinking level allows in one reply. When it runs out, the model is nudged to stop thinking and answer.

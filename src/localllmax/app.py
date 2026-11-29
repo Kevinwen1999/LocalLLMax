@@ -16,7 +16,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from localllmax.apis import CHAT_COMPLETIONS, MESSAGES, Api
+from localllmax.apis import ANTHROPIC_MESSAGES, CHAT_COMPLETIONS, Api
 from localllmax.config import Config
 from localllmax.governor import InvalidRequest, ThinkingWatcher
 from localllmax.sse import SseDecoder
@@ -100,12 +100,12 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         if not isinstance(model, str):
             return api.error(400, "invalid_model", "`model` must be a string.", param="model")
         profile = config.profiles.get(model)
-        offered = [name for name, p in config.profiles.items() if p.kind == "passthrough" or not api.passthrough_only]
+        offered = [name for name, p in config.profiles.items() if api.offers(p)]
         if profile is None:
             return api.error(
                 404, "model_not_found", f"Unknown model {model!r}. Valid models: {', '.join(offered)}.", param="model"
             )
-        if model not in offered:
+        if not api.offers(profile):
             return api.error(
                 400,
                 "model_not_supported",
@@ -198,7 +198,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         return await generate(CHAT_COMPLETIONS, request)
 
     async def messages(request: Request) -> Response:
-        return await generate(MESSAGES, request)
+        return await generate(ANTHROPIC_MESSAGES, request)
 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
@@ -209,7 +209,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         routes=[
             Route("/v1/models", list_models, methods=["GET"]),
             Route(CHAT_COMPLETIONS.path, chat_completions, methods=["POST"]),
-            Route(MESSAGES.path, messages, methods=["POST"]),
+            Route(ANTHROPIC_MESSAGES.path, messages, methods=["POST"]),
         ],
         lifespan=lifespan,
     )
