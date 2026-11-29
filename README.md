@@ -64,16 +64,20 @@ curl http://127.0.0.1:4000/admin/global-memory                      # read the g
 curl -X PUT http://127.0.0.1:4000/admin/global-memory -H "Content-Type: application/json" `
   -d '{"text": "Prefers Python. Works on Windows."}'                 # replace it
 curl http://127.0.0.1:4000/admin/conversations                      # conversations, with each branch's parent
-curl http://127.0.0.1:4000/admin/conversations/<id>                 # one conversation
+curl http://127.0.0.1:4000/admin/conversations/<id>                 # one conversation, with its summary
+curl http://127.0.0.1:4000/admin/conversations/<id>/snapshots       # its summary after each compaction
 curl http://127.0.0.1:4000/admin/conversations/<id>/transcript      # its transcript
+curl -X POST http://127.0.0.1:4000/admin/background/wait            # wait until compaction has finished
 ```
 
 The global memory reaches every managed conversation after its system prompt. Editing it
 costs each conversation one full reprocess on its next turn.
 
-A managed prompt may not grow past `[managed] window_tokens` (24K by default). Until
-compaction lands, a conversation that reaches it is refused with a context-length error;
-continue in a new conversation.
+Long conversations are **compacted**: once a conversation's prompt passes
+`[managed] compaction_trigger_tokens` (24K), the worker model folds its oldest turns into the
+conversation's summary, in the background after the reply, until the prompt is about
+`compaction_target_tokens` (16K). The transcript keeps every message; the next turn pays one
+full reprocess, and later turns reuse the cache again.
 
 ## Test
 

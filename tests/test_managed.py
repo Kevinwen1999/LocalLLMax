@@ -223,28 +223,6 @@ async def test_global_memory_edits_must_send_text(managed: httpx.AsyncClient) ->
     assert response.status_code == 400
 
 
-async def test_a_prompt_over_the_managed_window_is_refused_before_generating(
-    tmp_path: Path, engine: FakeLlamaServer
-) -> None:
-    # The fake engine counts one token per word; the window is far below the server's context.
-    engine.reply_json(completion("SQLite.", "One file."))
-    config = MANAGED_CONFIG + "\n[managed]\nwindow_tokens = 40\n"
-    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=config) as proxy:
-        first = await send(proxy, "conv-1", [SYSTEM, ASK])
-        long_message = {"role": "user", "content": "word " * 50}
-        refused = await send(proxy, "conv-1", [SYSTEM, ASK, {"role": "assistant", "content": "SQLite."}, long_message])
-        kept = await transcript(proxy, "conv-1")
-
-    assert first.status_code == 200
-    assert refused.status_code == 400
-    error = refused.json()["error"]
-    assert error["code"] == "context_length_exceeded"
-    assert "40-token window" in error["message"]
-    assert "new conversation" in error["message"]  # trimming wouldn't help; a new conversation does
-    assert len(engine.requests) == 1
-    assert len(kept) == 3
-
-
 async def test_a_stream_that_breaks_off_is_not_recorded_and_the_turn_can_be_resent(
     managed: httpx.AsyncClient, engine: FakeLlamaServer
 ) -> None:

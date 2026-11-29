@@ -66,14 +66,15 @@ ProfileKind = Literal["passthrough", "managed"]
 # Relative to the config file, like every other path in it.
 DEFAULT_STORE_PATH = Path("data/localllmax.db")
 
-# How many tokens a managed conversation's prompt may reach (spec #1: about 24K, well inside
-# the server's 64K context). Compaction will keep prompts under it.
-DEFAULT_MANAGED_WINDOW_TOKENS = 24576
-
-
 @dataclass(frozen=True)
 class ManagedSettings:
-    window_tokens: int = DEFAULT_MANAGED_WINDOW_TOKENS
+    """When managed conversations are compacted, and by which upstream (spec #1: compact past
+    about 24K tokens, down to about 16K, well inside the main server's 64K context)."""
+
+    compaction_trigger_tokens: int = 24576
+    compaction_target_tokens: int = 16384
+    # The upstream (the worker model) that writes the summaries.
+    compaction_upstream: str = "worker"
 
 
 @dataclass(frozen=True)
@@ -189,8 +190,22 @@ def _parse(raw: dict[str, Any], base_dir: Path) -> Config:
         else None,
         log_dir=_resolve((engine or {}).get("log_dir", "logs"), base_dir),
         store_path=_resolve(raw.get("store", {}).get("path", DEFAULT_STORE_PATH), base_dir),
-        managed=ManagedSettings(**raw.get("managed", {})),
+        managed=_parse_managed(raw.get("managed", {}), upstreams, profiles),
     )
+
+
+def _parse_managed(
+    raw: dict[str, Any], upstreams: dict[str, Upstream], profiles: dict[str, Profile]
+) -> ManagedSettings:
+    managed = ManagedSettings(**raw)
+    if managed.compaction_target_tokens >= managed.compaction_trigger_tokens:
+        raise ValueError("managed.compaction_target_tokens must be below managed.compaction_trigger_tokens")
+    if any(p.kind == "managed" for p in profiles.values()) and managed.compaction_upstream not in upstreams:
+        raise ValueError(
+            f"managed profiles need the compaction upstream {managed.compaction_upstream!r}; "
+            f"upstreams: {', '.join(upstreams)}"
+        )
+    return managed
 
 
 def _parse_launch(raw: dict[str, Any] | None, base_dir: Path) -> LaunchSettings | None:

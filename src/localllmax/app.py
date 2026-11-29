@@ -20,7 +20,8 @@ from localllmax.admin import admin_routes
 from localllmax.apis import ANTHROPIC_MESSAGES, CHAT_COMPLETIONS, Api
 from localllmax.config import Config
 from localllmax.governor import InvalidRequest, ThinkingWatcher
-from localllmax.managed import ConversationMismatch, ManagedTurn, count_prompt_tokens, plan_turn
+from localllmax.compaction import BackgroundJobs, Compactor
+from localllmax.managed import ConversationMismatch, ManagedTurn, plan_turn
 from localllmax.sse import SseDecoder
 from localllmax.store import Store
 from localllmax.usage import UsageWatcher
@@ -81,6 +82,9 @@ class _SlotHold:
 def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | None = None) -> Starlette:
     client = httpx.AsyncClient(transport=upstream_transport, timeout=None)
     store = Store(config.store_path)
+    jobs = BackgroundJobs()
+    worker = config.upstreams.get(config.managed.compaction_upstream)
+    compactor = Compactor(store, client, config.managed, worker.url if worker else "")
     # One generation at a time: the main server has a single slot shared by every harness.
     generation_slot = asyncio.Lock()
 
@@ -95,31 +99,13 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             }
         )
 
-    async def start_managed_turn(
-        api: Api, conversation_id: str | None, messages: list[dict[str, Any]], body: dict[str, Any], upstream_url: str
-    ) -> ManagedTurn | Response:
-        """The managed turn for this request, or the error response that refuses it."""
-        try:
-            turn = plan_turn(store, messages, conversation_id)
-        except ConversationMismatch as exc:
-            return api.error(409, "conversation_mismatch", str(exc), param="messages")
-        try:
-            prompt_tokens = await count_prompt_tokens(client, upstream_url, {**body, "messages": turn.prompt})
-        except httpx.TransportError as exc:
-            return upstream_unavailable(api, upstream_url, exc)
-        except httpx.HTTPStatusError as exc:
-            return relay_engine_error(api, exc.response.status_code, exc.response.content)
-        window = config.managed.window_tokens
-        if prompt_tokens > window:
-            # Trimming the history wouldn't help: the proxy builds the prompt from the transcript.
-            return api.error(
-                400,
-                "context_length_exceeded",
-                f"This managed conversation's prompt is {prompt_tokens} tokens, over its {window}-token window. "
-                "Until compaction is supported, continue in a new conversation.",
-                param="messages",
-            )
-        return turn
+    def recorded(turn: ManagedTurn, upstream_url: str) -> None:
+        """After a turn is recorded: compact its conversation if it has grown past the trigger,
+        in the background, so the harness never waits on it."""
+        jobs.schedule(
+            f"compact:{turn.conversation_id}",
+            lambda: compactor.compact_if_needed(turn.conversation_id, upstream_url),
+        )
 
     async def generate(api: Api, request: Request) -> Response:
         """Relay one generation request to the engine endpoint of the same API."""
@@ -167,11 +153,11 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         reply_headers: dict[str, str] = {}
         if managed:
             # Planned while holding the slot, so two requests can't both extend the same transcript.
-            started = await start_managed_turn(api, conversation_id, body["messages"], prepared.body, upstream_url)
-            if isinstance(started, Response):
+            try:
+                turn = plan_turn(store, body["messages"], conversation_id)
+            except ConversationMismatch as exc:
                 hold.release()
-                return started
-            turn = started
+                return api.error(409, "conversation_mismatch", str(exc), param="messages")
             upstream_body = {**prepared.body, "messages": turn.prompt}
             # So a harness that sent no header can name the conversation from now on.
             reply_headers[CONVERSATION_HEADER] = turn.conversation_id
@@ -182,8 +168,8 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         if not body.get("stream"):
             try:
                 reply = await client.send(upstream_request)
-                if reply.status_code == 200 and turn is not None:
-                    turn.record_whole(reply.json())
+                if reply.status_code == 200 and turn is not None and turn.record_whole(reply.json()):
+                    recorded(turn, upstream_url)
             except httpx.TransportError as exc:
                 return upstream_unavailable(api, upstream_url, exc)
             finally:
@@ -243,8 +229,8 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                             await end_thinking()
                     yield data
                 usage.log()
-                if turn is not None:
-                    turn.record_streamed()
+                if turn is not None and turn.record_streamed():
+                    recorded(turn, upstream_url)
             finally:
                 await reply.aclose()
                 hold.release()
@@ -263,6 +249,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         yield
+        await jobs.wait()
         await client.aclose()
         store.close()
 
@@ -271,7 +258,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             Route("/v1/models", list_models, methods=["GET"]),
             Route(CHAT_COMPLETIONS.path, chat_completions, methods=["POST"]),
             Route(ANTHROPIC_MESSAGES.path, messages, methods=["POST"]),
-            *admin_routes(store),
+            *admin_routes(store, jobs),
         ],
         lifespan=lifespan,
     )

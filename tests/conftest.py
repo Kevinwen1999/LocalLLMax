@@ -8,7 +8,7 @@ import pytest
 
 from localllmax.app import create_app
 from localllmax.config import Config, load_config
-from tests.fakes import FakeLlamaServer
+from tests.fakes import FakeLlamaServer, RoutingTransport
 
 BASE_CONFIG = """
 [proxy]
@@ -24,10 +24,14 @@ upstream = "main"
 upstream_model = "qwen3.8-27b"
 """
 
-# BASE_CONFIG plus the managed profiles: thinking at the default level, and thinking off.
+# BASE_CONFIG plus the managed profiles (thinking at the default level, and thinking off) and
+# the worker upstream that writes their summaries.
 MANAGED_CONFIG = (
     BASE_CONFIG
     + """
+[upstream.worker]
+url = "http://worker.fake"
+
 [profiles."qwen3.8-managed"]
 kind = "managed"
 upstream = "main"
@@ -73,7 +77,19 @@ async def proxy(tmp_path: Path, engine: FakeLlamaServer) -> AsyncIterator[httpx.
 
 
 @pytest.fixture
-async def managed(tmp_path: Path, engine: FakeLlamaServer) -> AsyncIterator[httpx.AsyncClient]:
-    """A proxy with the managed profiles, backed by the fake engine."""
-    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=MANAGED_CONFIG) as client:
+def worker() -> FakeLlamaServer:
+    """The fake worker server, which writes compaction summaries."""
+    return FakeLlamaServer()
+
+
+def upstreams(engine: FakeLlamaServer, worker: FakeLlamaServer) -> RoutingTransport:
+    return RoutingTransport({"main.fake": engine, "worker.fake": worker})
+
+
+@pytest.fixture
+async def managed(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> AsyncIterator[httpx.AsyncClient]:
+    """A proxy with the managed profiles, backed by the fake main and worker servers."""
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=MANAGED_CONFIG) as client:
         yield client

@@ -6,9 +6,10 @@ messages are the longest prefix of the history. A history that matches a convers
 some message and then differs (an edited or regenerated message) starts a branch there.
 
 The prompt is then built from the transcript, in the append-only layout of ADR 0002: the
-system prompt with the global memory after it, then every earlier turn with its thinking
-exactly as generated, then the new messages. (Core memory and the summary have reserved
-places between the global memory and the turns; they arrive with compaction.)
+system prompt, then the global memory and the conversation's summary, then every turn still
+in view with its thinking exactly as generated, then the new messages. Compaction (see
+compaction.py) is the only thing that moves where the turns in view start. (Core memory has a
+reserved place between the global memory and the summary; it arrives in a later ticket.)
 """
 
 from __future__ import annotations
@@ -18,10 +19,8 @@ import json
 import uuid
 from typing import Any
 
-import httpx
-
 from localllmax.replies import first_choice
-from localllmax.store import BranchPoint, PrefixMatch, Store, TranscriptRow
+from localllmax.store import BranchPoint, ConversationInfo, PrefixMatch, Store, TranscriptRow
 
 
 class ConversationMismatch(ValueError):
@@ -61,16 +60,22 @@ class ManagedTurn:
         """Take one streamed event of the reply."""
         self._streamed.observe(event)
 
-    def record_streamed(self) -> None:
+    def record_streamed(self) -> bool:
+        """Record the streamed reply, if it finished; True if the turn was recorded."""
         # A stream that broke off (an engine error event, no finish reason) isn't recorded: the
         # harness never got a whole reply, so it resends the turn.
-        if self._streamed.finished:
-            self._record(self._streamed.message())
+        if not self._streamed.finished:
+            return False
+        self._record(self._streamed.message())
+        return True
 
-    def record_whole(self, payload: dict[str, Any]) -> None:
+    def record_whole(self, payload: dict[str, Any]) -> bool:
+        """Record a non-streamed reply; True if the turn was recorded."""
         message = first_choice(payload).get("message")
-        if isinstance(message, dict):
-            self._record(message)
+        if not isinstance(message, dict):
+            return False
+        self._record(message)
+        return True
 
     def _record(self, reply: dict[str, Any]) -> None:
         # A new conversation or branch is only created now, so a failed turn leaves nothing behind.
@@ -89,7 +94,7 @@ def plan_turn(store: Store, messages: list[dict[str, Any]], conversation_id: str
                 f"The messages don't continue conversation {conversation_id!r}: its {len(stored)} stored "
                 "messages must be a prefix of them, followed by at least one new message."
             )
-        return _turn(store, conversation_id, stored, messages, hashes)
+        return _turn(store, conversation_id, stored, messages, hashes, store.conversation(conversation_id))
 
     matches = store.prefix_matches(hashes)
     if repeated := next((m for m in matches if m.shared == m.length == len(messages)), None):
@@ -99,17 +104,17 @@ def plan_turn(store: Store, messages: list[dict[str, Any]], conversation_id: str
         )
     continued = _longest([m for m in matches if m.continued_by(len(messages))])
     if continued is not None:
+        info = store.conversation(continued.conversation_id)
         stored = store.transcript(continued.conversation_id) or []
-        return _turn(store, continued.conversation_id, stored, messages, hashes)
+        return _turn(store, continued.conversation_id, stored, messages, hashes, info)
     # Sharing only a system prompt doesn't make a branch: unrelated conversations often share one.
-    system_prompt_length = next((i for i, m in enumerate(messages) if m.get("role") not in SYSTEM_ROLES), len(messages))
-    diverged = _longest([m for m in matches if m.branches_after(system_prompt_length)])
+    diverged = _longest([m for m in matches if m.branches_after(system_prompt_length(messages))])
     new_id = f"c-{uuid.uuid4().hex[:16]}"
     if diverged is None:
-        return _turn(store, new_id, [], messages, hashes)
+        return _turn(store, new_id, [], messages, hashes, None)
     shared = (store.transcript(diverged.conversation_id) or [])[: diverged.shared]
     branch_of = BranchPoint(diverged.conversation_id, diverged.shared)
-    return _turn(store, new_id, shared, messages, hashes, branch_of=branch_of)
+    return _turn(store, new_id, shared, messages, hashes, None, branch_of=branch_of)
 
 
 def _turn(
@@ -118,12 +123,18 @@ def _turn(
     stored: list[dict[str, Any]],
     messages: list[dict[str, Any]],
     hashes: list[str],
+    info: ConversationInfo | None,
     *,
     branch_of: BranchPoint | None = None,
 ) -> ManagedTurn:
     new = [TranscriptRow(m, h) for m, h in zip(messages[len(stored):], hashes[len(stored):])]
     # The stored copies, not the harness's: they keep each reply's thinking word for word.
-    prompt = _with_global_memory([*stored, *(m for m, _ in new)], store.global_memory())
+    prompt = model_view(
+        [*stored, *(m for m, _ in new)],
+        global_memory=store.global_memory(),
+        summary=info.summary if info else "",
+        compacted_through=info.compacted_through if info else 0,
+    )
     return ManagedTurn(store, conversation_id, prompt, new, hashes[-1] if hashes else "", branch_of=branch_of)
 
 
@@ -157,26 +168,37 @@ def _chain(previous: str, message: dict[str, Any]) -> str:
     return hashlib.sha256(f"{previous}|{canonical}".encode()).hexdigest()
 
 
-async def count_prompt_tokens(client: httpx.AsyncClient, engine_url: str, body: dict[str, Any]) -> int:
-    """Exactly how many tokens the engine will see for this request: its chat template applied
-    by the engine itself, then tokenized with the template's special tokens."""
-    rendering = {k: body[k] for k in ("messages", "tools", "chat_template_kwargs") if k in body}
-    applied = await client.post(f"{engine_url}/apply-template", json=rendering)
-    applied.raise_for_status()
-    tokens = await client.post(f"{engine_url}/tokenize", json={"content": applied.json()["prompt"]})
-    tokens.raise_for_status()
-    return len(tokens.json()["tokens"])
-
-
 GLOBAL_MEMORY_HEADER = "## About the user"
+SUMMARY_HEADER = "## Earlier in this conversation"
 
 
-def _with_global_memory(messages: list[dict[str, Any]], global_memory: str) -> list[dict[str, Any]]:
-    """The messages with the global memory at the end of the system prompt (one system message,
-    which is all the Qwen3.8 template accepts)."""
-    if not global_memory.strip():
+def model_view(
+    stored: list[dict[str, Any]], *, global_memory: str, summary: str = "", compacted_through: int = 0
+) -> list[dict[str, Any]]:
+    """What the model sees of a stored conversation: its system prompt, then the global memory
+    and the summary, then the messages from `compacted_through` on (the ones before it are in
+    the summary). Everything up to the turns changes only when the global memory is edited or
+    the conversation is compacted."""
+    head = system_prompt_length(stored)
+    in_view = [*stored[:head], *stored[max(head, compacted_through):]]
+    blocks = [
+        f"{header}\n\n{text.strip()}"
+        for header, text in ((GLOBAL_MEMORY_HEADER, global_memory), (SUMMARY_HEADER, summary))
+        if text.strip()
+    ]
+    return _with_system_blocks(in_view, "\n\n".join(blocks))
+
+
+def system_prompt_length(messages: list[dict[str, Any]]) -> int:
+    """How many messages at the start are instructions rather than turns."""
+    return next((i for i, m in enumerate(messages) if m.get("role") not in SYSTEM_ROLES), len(messages))
+
+
+def _with_system_blocks(messages: list[dict[str, Any]], block: str) -> list[dict[str, Any]]:
+    """The messages with this block at the end of the system prompt (one system message, which
+    is all the Qwen3.8 template accepts)."""
+    if not block:
         return messages
-    block = f"{GLOBAL_MEMORY_HEADER}\n\n{global_memory.strip()}"
     if messages and messages[0].get("role") == "system":
         system, rest = messages[0], messages[1:]
         content = system.get("content")

@@ -1,5 +1,5 @@
 """The operator's admin API, on the proxy's own localhost listener: edit the global memory, and
-inspect managed conversations (their branches and transcripts)."""
+inspect managed conversations (their branches, summaries, snapshots and transcripts)."""
 
 from __future__ import annotations
 
@@ -10,10 +10,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from localllmax.compaction import BackgroundJobs
 from localllmax.store import Store
 
 
-def admin_routes(store: Store) -> list[Route]:
+def admin_routes(store: Store, jobs: BackgroundJobs) -> list[Route]:
     async def get_global_memory(request: Request) -> JSONResponse:
         return JSONResponse({"text": store.global_memory()})
 
@@ -37,6 +38,18 @@ def admin_routes(store: Store) -> list[Route]:
             return JSONResponse({"error": f"No conversation {conversation_id!r}."}, status_code=404)
         return JSONResponse(asdict(info))
 
+    async def get_snapshots(request: Request) -> JSONResponse:
+        conversation_id = request.path_params["conversation_id"]
+        if store.conversation(conversation_id) is None:
+            return JSONResponse({"error": f"No conversation {conversation_id!r}."}, status_code=404)
+        return JSONResponse({"snapshots": [asdict(s) for s in store.snapshots(conversation_id)]})
+
+    async def wait_for_background(request: Request) -> JSONResponse:
+        """Returns once background work (compaction) has finished, so tests and evals can wait
+        on it instead of sleeping."""
+        await jobs.wait()
+        return JSONResponse({"pending": 0})
+
     async def get_transcript(request: Request) -> JSONResponse:
         conversation_id = request.path_params["conversation_id"]
         messages = store.transcript(conversation_id)
@@ -47,8 +60,10 @@ def admin_routes(store: Store) -> list[Route]:
     return [
         Route("/admin/global-memory", get_global_memory, methods=["GET"]),
         Route("/admin/global-memory", put_global_memory, methods=["PUT"]),
+        Route("/admin/background/wait", wait_for_background, methods=["POST"]),
         Route("/admin/conversations", list_conversations, methods=["GET"]),
         # Before the bare id route, whose path parameter would otherwise swallow "/transcript".
         Route("/admin/conversations/{conversation_id:path}/transcript", get_transcript, methods=["GET"]),
+        Route("/admin/conversations/{conversation_id:path}/snapshots", get_snapshots, methods=["GET"]),
         Route("/admin/conversations/{conversation_id:path}", get_conversation, methods=["GET"]),
     ]

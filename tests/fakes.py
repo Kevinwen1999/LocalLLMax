@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -125,3 +126,14 @@ def parse_sse(raw: bytes) -> list[dict[str, Any] | str]:
         data = data_lines[0][len("data: "):]
         out.append(data if data == "[DONE]" else json.loads(data))
     return out
+
+
+class RoutingTransport(httpx.AsyncBaseTransport):
+    """Sends each upstream request to the fake server for its host, so the main and worker
+    fakes each record only their own requests."""
+
+    def __init__(self, servers: dict[str, FakeLlamaServer]) -> None:
+        self._transports = {host: httpx.ASGITransport(app=server.app()) for host, server in servers.items()}
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._transports[request.url.host].handle_async_request(request)

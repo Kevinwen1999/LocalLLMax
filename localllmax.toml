@@ -64,10 +64,12 @@ extra_args = ["--batch-size", "2048", "--ubatch-size", "2048"]
 [store]
 path = "data/localllmax.db"
 
-# A managed conversation's prompt may not grow past this many tokens; compaction will keep it
-# under. Well inside the main server's 64K context.
+# Compaction: once a managed conversation's prompt passes the trigger, the oldest turns are
+# folded into its summary (written by the worker upstream) until the prompt is about the target.
 [managed]
-window_tokens = 24576
+compaction_trigger_tokens = 24576
+compaction_target_tokens = 16384
+compaction_upstream = "worker"
 
 # Thinking levels: reasoning budget in tokens ("off" disables thinking). A harness picks a
 # level with `reasoning_effort` (none/minimal -> off, low, medium, high/xhigh -> high).
