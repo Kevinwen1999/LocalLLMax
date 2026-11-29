@@ -1,0 +1,31 @@
+"""Engine output samples shared by several test modules."""
+
+from __future__ import annotations
+
+from typing import Any
+
+# A leading space and no trailing newline, so the forced message tokenizes the same as the
+# re-rendered history and the next turn stays cached (runtime eval, 2026-11-28).
+BUDGET_MESSAGE = (
+    " Considering the limited time by the user, I have to give the solution based on the thinking directly now."
+)
+
+LOOPING = ["Let me reconsider the problem again. "] * 15
+# Long enough (several thousand characters) to fill the loop detector's window, but never repeating.
+VARIED = [
+    f"Step {i}: consider how the {w} of light at {i * 7} nm shifts once it meets air molecule {i * 13}. "
+    for i, w in enumerate(
+        ["colour", "angle", "phase", "intensity", "spectrum", "path", "speed", "density", "scatter", "result"] * 6
+    )
+]
+
+# What llama-server b12835 returns when the prompt doesn't fit (captured from the real server).
+ENGINE_OVERFLOW: dict[str, Any] = {
+    "error": {
+        "code": 400,
+        "message": "request (70120 tokens) exceeds the available context size (65536 tokens), try increasing it",
+        "type": "exceed_context_size_error",
+        "n_prompt_tokens": 70120,
+        "n_ctx": 65536,
+    }
+}

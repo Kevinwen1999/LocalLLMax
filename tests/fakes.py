@@ -1,0 +1,154 @@
+"""Scripted stand-in for a llama-server instance, used behind the proxy in tests.
+
+Each test scripts the replies the fake engine will give and then inspects the
+requests it received. Nothing here knows about the proxy's internals.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+from collections.abc import AsyncIterator, Iterator
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+
+@dataclass
+class _Reply:
+    status: int = 200
+    body: dict[str, Any] | None = None
+    stream_events: list[dict[str, Any]] | None = None
+    delay: float = 0.0
+
+
+@dataclass
+class FakeLlamaServer:
+    """A fake llama-server that plays back scripted replies in order."""
+
+    requests: list[dict[str, Any]] = field(default_factory=list)
+    # The endpoint each request went to, in the same order.
+    paths: list[str] = field(default_factory=list)
+    control_calls: list[dict[str, Any]] = field(default_factory=list)
+    control_status: int = 200
+    # 503 is what llama-server answers on /health while it loads the model.
+    health_status: int = 200
+    max_in_flight: int = 0
+    _in_flight: int = 0
+    _replies: list[_Reply] = field(default_factory=list)
+
+    def reply_json(self, body: dict[str, Any], *, status: int = 200, delay: float = 0.0) -> None:
+        self._replies.append(_Reply(status=status, body=body, delay=delay))
+
+    def reply_stream(self, events: list[dict[str, Any]], *, delay: float = 0.0) -> None:
+        self._replies.append(_Reply(stream_events=events, delay=delay))
+
+    def app(self) -> Starlette:
+        return Starlette(
+            routes=[
+                Route("/v1/chat/completions", self._generate, methods=["POST"]),
+                Route("/v1/messages", self._generate, methods=["POST"]),
+                Route("/v1/chat/completions/control", self._control, methods=["POST"]),
+                Route("/apply-template", self._apply_template, methods=["POST"]),
+                Route("/tokenize", self._tokenize, methods=["POST"]),
+                Route("/health", self._health, methods=["GET"]),
+            ]
+        )
+
+    async def _health(self, request: Request) -> Response:
+        if self.health_status == 200:
+            return JSONResponse({"status": "ok"})
+        return JSONResponse({"error": {"code": self.health_status, "message": "Loading model"}},
+                            status_code=self.health_status)
+
+    async def _apply_template(self, request: Request) -> Response:
+        """A stand-in chat template: the tools on one line, then each message as its role, text and
+        reasoning on one line."""
+        body = await request.json()
+        lines = [f"<tools> {json.dumps(body['tools'])}"] if body.get("tools") else []
+        for message in body["messages"]:
+            content = message.get("content")
+            text = content if isinstance(content, str) else json.dumps(content) if content else ""
+            lines.append(f"<{message['role']}> {text} {message.get('reasoning_content', '')}")
+        return JSONResponse({"prompt": "\n".join(lines)})
+
+    async def _tokenize(self, request: Request) -> Response:
+        """One token per whitespace-separated word, so tests can size prompts by word count."""
+        return JSONResponse({"tokens": list(range(len((await request.json())["content"].split())))})
+
+    async def _control(self, request: Request) -> Response:
+        self.control_calls.append(await request.json())
+        return JSONResponse({"success": self.control_status == 200}, status_code=self.control_status)
+
+    async def _generate(self, request: Request) -> Response:
+        self.requests.append(await request.json())
+        self.paths.append(request.url.path)
+        if not self._replies:
+            return JSONResponse({"error": {"message": "fake: no reply scripted"}}, status_code=500)
+        reply = self._replies.pop(0)
+        if reply.stream_events is not None:
+            return StreamingResponse(
+                self._stream(reply.stream_events, reply.delay, done=request.url.path == "/v1/chat/completions"),
+                media_type="text/event-stream",
+            )
+        with self._generating():
+            await asyncio.sleep(reply.delay)
+        return JSONResponse(reply.body, status_code=reply.status)
+
+    @contextlib.contextmanager
+    def _generating(self) -> Iterator[None]:
+        """Track how many generations overlap, so tests can check the proxy serialises them."""
+        self._in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self._in_flight)
+        try:
+            yield
+        finally:
+            self._in_flight -= 1
+
+    async def _stream(self, events: list[dict[str, Any]], delay: float, *, done: bool) -> AsyncIterator[bytes]:
+        # Chat Completions streams end with a literal [DONE]; Anthropic Messages streams don't.
+        with self._generating():
+            for event in events:
+                await asyncio.sleep(delay)
+                yield sse(event)
+            if done:
+                yield b"data: [DONE]\n\n"
+
+
+def sse(event: dict[str, Any]) -> bytes:
+    # Anthropic-format events name themselves in an `event:` line, as llama-server sends them.
+    name = f"event: {event['type']}\n" if "type" in event else ""
+    return f"{name}data: {json.dumps(event)}\n\n".encode()
+
+
+def parse_sse(raw: bytes) -> list[dict[str, Any] | str]:
+    """Split an SSE body into decoded JSON events, keeping the literal `[DONE]`."""
+    out: list[dict[str, Any] | str] = []
+    for block in raw.decode().split("\n\n"):
+        data_lines = [line for line in block.strip().splitlines() if line.startswith("data: ")]
+        if not data_lines:
+            continue
+        data = data_lines[0][len("data: "):]
+        out.append(data if data == "[DONE]" else json.loads(data))
+    return out
+
+
+class RoutingTransport(httpx.AsyncBaseTransport):
+    """Sends each upstream request to the fake server for its host, so the main and worker
+    fakes each record only their own requests."""
+
+    def __init__(self, servers: dict[str, FakeLlamaServer]) -> None:
+        self._transports = {host: httpx.ASGITransport(app=server.app()) for host, server in servers.items()}
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        transport = self._transports.get(request.url.host)
+        if transport is None:
+            # A host with no fake behaves like a llama-server that isn't running.
+            raise httpx.ConnectError("connection refused", request=request)
+        return await transport.handle_async_request(request)

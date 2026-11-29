@@ -1,0 +1,41 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from localllmax.config import load_config
+from tests.conftest import BASE_CONFIG
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.20", "::"])
+def test_proxy_refuses_to_listen_beyond_localhost(tmp_path: Path, host: str) -> None:
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(BASE_CONFIG.replace('host = "127.0.0.1"', f'host = "{host}"'))
+
+    with pytest.raises(ValueError, match="localhost"):
+        load_config(config_file)
+
+
+def test_config_saved_with_a_utf8_byte_order_mark_loads(tmp_path: Path) -> None:
+    # Windows PowerShell 5.1 and Notepad write UTF-8 with a BOM.
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_bytes(b"\xef\xbb\xbf" + BASE_CONFIG.encode())
+
+    assert "qwen3.8-passthrough" in load_config(config_file).profiles
+
+
+def test_profile_of_an_unknown_kind_is_refused(tmp_path: Path) -> None:
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(BASE_CONFIG.replace('kind = "passthrough"', 'kind = "smart"'))
+
+    with pytest.raises(ValueError, match="kind"):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
+def test_proxy_accepts_loopback_hosts(tmp_path: Path, host: str) -> None:
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(BASE_CONFIG.replace('host = "127.0.0.1"', f'host = "{host}"'))
+
+    assert load_config(config_file).proxy.host == host

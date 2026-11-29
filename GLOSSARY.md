@@ -1,6 +1,6 @@
 # LocalLLMax
 
-A shared, OpenAI-compatible endpoint that lets several harnesses hold long coding and research conversations with a local model whose working window is kept small.
+A shared endpoint, compatible with OpenAI's and Anthropic's APIs, that lets several harnesses hold long coding and research conversations with a local model whose working window is kept small.
 
 ## Language
 
@@ -27,7 +27,7 @@ An ordered history of messages that the proxy recognises as continuing across re
 _Avoid_: chat, session, thread
 
 **Branch**:
-A new conversation that shares an earlier conversation's history up to some message and then differs, as when a harness edits or regenerates an earlier message.
+A new conversation that shares an earlier conversation's history up to some message and then differs, as when a harness edits or regenerates an earlier message. Sharing only the system prompt doesn't make a branch: unrelated conversations often start with the same one, so editing the very first user message starts a new conversation.
 _Avoid_: fork, copy
 
 **Core memory**:
@@ -54,4 +54,12 @@ _Avoid_: checkpoint (that word means the inference engine's cache checkpoints), 
 
 **Thinking level**:
 How much the model may reason before answering: off, or a named budget such as low, medium or high. Each profile sets a default, and a harness may override it.
-_Avoid_: reasoning mode, effort (except when naming the harness's `reasoning_effort` field)
+_Avoid_: reasoning mode, effort (except when naming a harness field: `reasoning_effort`, `output_config.effort`)
+
+**Reasoning budget**:
+The most thinking tokens a thinking level allows in one reply. When it runs out, the model is nudged to stop thinking and answer.
+_Avoid_: thinking limit, max reasoning
+
+**Thinking governor**:
+The part of the proxy that sets each request's thinking level and ends thinking early when the reasoning starts repeating itself.
+_Avoid_: reasoning controller, think limiter

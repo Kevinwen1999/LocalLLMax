@@ -1,0 +1,9 @@
+#!/bin/sh
+# The same checks as CI (.github/workflows/checks.yml), before each commit.
+# Enable once per clone: git config core.hooksPath .githooks
+set -e
+python=.venv/Scripts/python
+[ -x "$python.exe" ] || [ -x "$python" ] || python=.venv/bin/python
+"$python" -m ruff check src tests evals
+"$python" -m mypy
+"$python" -m pytest -q

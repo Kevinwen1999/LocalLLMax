@@ -1,0 +1,271 @@
+"""Loading the single LocalLLMax config file."""
+
+from __future__ import annotations
+
+import ipaddress
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, get_args
+
+# Qwen3.8 model card sampler settings, one set for thinking on and one for thinking level
+# "off". `min_p` is explicit because llama.cpp defaults it to 0.05.
+QWEN_THINKING_SAMPLING: dict[str, float | int] = {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+}
+QWEN_NON_THINKING_SAMPLING: dict[str, float | int] = {
+    "temperature": 0.7,
+    "top_p": 0.8,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 1.5,
+}
+
+# Thinking levels and their reasoning budgets in tokens. A budget of 0 turns thinking off.
+DEFAULT_THINKING_LEVELS: dict[str, int] = {"off": 0, "low": 1024, "medium": 4096, "high": 12288}
+DEFAULT_THINKING_LEVEL = "medium"
+# The nudge Qwen documents for ending thinking early, reshaped so the next turn stays cached
+# (runtime eval, 2026-11-28). The engine tokenizes this message on its own, while the next
+# turn re-tokenizes the whole re-rendered history, so its edges must tokenize the same both
+# ways: a leading space (Qwen's "\n\n" merges with a newline or space the reasoning was cut
+# off at) and no trailing newline (the engine appends "\n</think>" itself, and the template
+# re-renders the trimmed reasoning followed by "\n</think>"). Either mismatch makes the next
+# turn reprocess the whole previous answer.
+DEFAULT_BUDGET_MESSAGE = (
+    " Considering the limited time by the user, I have to give the solution based on the thinking directly now."
+)
+
+
+@dataclass(frozen=True)
+class LoopDetectorSettings:
+    """A loop is the latest `run_chars` of reasoning appearing `repeats` times within the
+    last `window_chars`. Characters stand in for tokens (about 4 per token), because the
+    stream carries text, not token ids: 120 characters is roughly a 30-token run."""
+
+    run_chars: int = 120
+    repeats: int = 3
+    window_chars: int = 4000
+
+
+@dataclass(frozen=True)
+class ThinkingSettings:
+    """Thinking levels and the thinking governor's settings, shared by all profiles."""
+
+    levels: dict[str, int]
+    budget_message: str
+    loop_detector: LoopDetectorSettings
+
+# Passthrough: the harness's history reaches the model as sent. Managed: the proxy keeps the
+# conversation and builds each prompt from its transcript.
+ProfileKind = Literal["passthrough", "managed"]
+
+# Relative to the config file, like every other path in it.
+DEFAULT_STORE_PATH = Path("data/localllmax.db")
+
+@dataclass(frozen=True)
+class ManagedSettings:
+    """When managed conversations are compacted, and by which upstream (spec #1: compact past
+    about 24K tokens, down to about 16K, well inside the main server's 64K context)."""
+
+    compaction_trigger_tokens: int = 24576
+    compaction_target_tokens: int = 16384
+    # The upstream (the worker model) that writes the summaries.
+    compaction_upstream: str = "worker"
+    # How much transcript text the worker folds into the summary in one pass; more takes several
+    # passes. 24,000 characters (about 6K tokens) leaves room in the worker's 16K context.
+    compaction_fold_chars: int = 24000
+
+
+@dataclass(frozen=True)
+class ProxySettings:
+    host: str
+    port: int
+
+
+@dataclass(frozen=True)
+class LaunchSettings:
+    """How the startup command runs one llama-server instance."""
+
+    # Matched against `nvidia-smi` GPU names, e.g. "RTX 3090"; the server sees only that GPU.
+    gpu: str
+    # `~` expands to the user's home, so the file can name LM Studio's model folder portably.
+    model: Path
+    ctx_size: int
+    # The model name the server answers to; profiles send it as `upstream_model`.
+    alias: str | None = None
+    parallel: int = 1
+    cache_type_k: str = "f16"
+    cache_type_v: str = "f16"
+    flash_attn: str = "auto"
+    # Host-RAM prompt cache in MiB (llama-server's default is 8192).
+    cache_ram_mib: int | None = None
+    # Speculative decoding from the model's built-in multi-token-prediction head.
+    mtp: bool = False
+    embeddings: bool = False
+    extra_args: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Upstream:
+    """A llama-server instance the proxy forwards to."""
+
+    name: str
+    url: str
+    launch: LaunchSettings | None = None
+
+
+@dataclass(frozen=True)
+class EngineSettings:
+    """Where the pinned llama-server build lives, for the startup command."""
+
+    llama_server: Path
+    # The build the config was written for; the startup command warns on a mismatch.
+    build: str | None
+
+
+@dataclass(frozen=True)
+class Profile:
+    """A named set of behaviours, selected by the harness through the model name."""
+
+    name: str
+    kind: ProfileKind
+    upstream: Upstream
+    upstream_model: str
+    # Sampler values that replace the Qwen defaults for this profile.
+    sampling_overrides: dict[str, float | int]
+    # The thinking level used when the harness doesn't ask for one.
+    default_thinking_level: str
+
+
+@dataclass(frozen=True)
+class Config:
+    proxy: ProxySettings
+    upstreams: dict[str, Upstream]
+    profiles: dict[str, Profile]
+    thinking: ThinkingSettings
+    engine: EngineSettings | None = None
+    # Where the proxy and each llama-server write their logs.
+    log_dir: Path = Path("logs")
+    # The SQLite file holding managed conversations' transcripts and the global memory.
+    store_path: Path = DEFAULT_STORE_PATH
+    managed: ManagedSettings = ManagedSettings()
+
+    def log_file(self, name: str) -> Path:
+        """The log of the proxy ("proxy") or of one llama-server (its upstream name)."""
+        return self.log_dir / f"{name}.log"
+
+
+def load_config(path: Path) -> Config:
+    # utf-8-sig drops the byte-order mark that Windows editors and PowerShell 5.1 often add.
+    raw = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    return _parse(raw, base_dir=path.parent)
+
+
+def _parse(raw: dict[str, Any], base_dir: Path) -> Config:
+    proxy = raw.get("proxy", {})
+    host = proxy.get("host", "127.0.0.1")
+    if not _is_loopback(host):
+        raise ValueError(f"proxy.host {host!r} is not a loopback address; LocalLLMax listens on localhost only")
+
+    thinking = _parse_thinking(raw.get("thinking", {}))
+    upstreams = {
+        name: Upstream(name=name, url=u["url"], launch=_parse_launch(u.get("launch"), base_dir))
+        for name, u in raw.get("upstream", {}).items()
+    }
+    profiles = {
+        name: _parse_profile(name, p, upstreams, thinking) for name, p in raw.get("profiles", {}).items()
+    }
+    engine = raw.get("engine")
+    return Config(
+        proxy=ProxySettings(host=host, port=int(proxy.get("port", 4000))),
+        upstreams=upstreams,
+        profiles=profiles,
+        thinking=thinking,
+        engine=EngineSettings(
+            llama_server=_resolve(engine["llama_server"], base_dir),
+            build=engine.get("build"),
+        )
+        if engine
+        else None,
+        log_dir=_resolve((engine or {}).get("log_dir", "logs"), base_dir),
+        store_path=_resolve(raw.get("store", {}).get("path", DEFAULT_STORE_PATH), base_dir),
+        managed=_parse_managed(raw.get("managed", {}), upstreams, profiles),
+    )
+
+
+def _parse_managed(
+    raw: dict[str, Any], upstreams: dict[str, Upstream], profiles: dict[str, Profile]
+) -> ManagedSettings:
+    managed = ManagedSettings(**raw)
+    if managed.compaction_target_tokens >= managed.compaction_trigger_tokens:
+        raise ValueError("managed.compaction_target_tokens must be below managed.compaction_trigger_tokens")
+    if any(p.kind == "managed" for p in profiles.values()) and managed.compaction_upstream not in upstreams:
+        raise ValueError(
+            f"managed profiles need the compaction upstream {managed.compaction_upstream!r}; "
+            f"upstreams: {', '.join(upstreams)}"
+        )
+    return managed
+
+
+def _parse_launch(raw: dict[str, Any] | None, base_dir: Path) -> LaunchSettings | None:
+    if raw is None:
+        return None
+    fields = dict(raw)
+    fields["model"] = _resolve(fields["model"], base_dir)
+    fields["extra_args"] = tuple(fields.get("extra_args", ()))
+    return LaunchSettings(**fields)
+
+
+def _resolve(path: str | Path, base_dir: Path) -> Path:
+    """Relative paths in the config are relative to the config file, not the working directory."""
+    p = Path(path).expanduser()
+    return p if p.is_absolute() else base_dir / p
+
+
+def _parse_thinking(raw: dict[str, Any]) -> ThinkingSettings:
+    return ThinkingSettings(
+        levels={**DEFAULT_THINKING_LEVELS, **raw.get("levels", {})},
+        # Trailing whitespace always breaks cache reuse on the next turn (see DEFAULT_BUDGET_MESSAGE),
+        # so it is dropped. The leading edge is left alone: a single space is what keeps the cache.
+        budget_message=raw.get("budget_message", DEFAULT_BUDGET_MESSAGE).rstrip(),
+        loop_detector=LoopDetectorSettings(**raw.get("loop_detector", {})),
+    )
+
+
+def _parse_profile(
+    name: str, raw: dict[str, Any], upstreams: dict[str, Upstream], thinking: ThinkingSettings
+) -> Profile:
+    kind = raw["kind"]
+    if kind not in get_args(ProfileKind):
+        raise ValueError(
+            f"profile {name!r} has kind {kind!r}; supported kinds: {', '.join(get_args(ProfileKind))}"
+        )
+    upstream = upstreams.get(raw["upstream"])
+    if upstream is None:
+        raise ValueError(f"profile {name!r} names unknown upstream {raw['upstream']!r}")
+    level = raw.get("default_thinking_level", DEFAULT_THINKING_LEVEL)
+    if level not in thinking.levels:
+        raise ValueError(
+            f"profile {name!r} has thinking level {level!r}; levels: {', '.join(thinking.levels)}"
+        )
+    return Profile(
+        name=name,
+        kind=kind,
+        upstream=upstream,
+        upstream_model=raw["upstream_model"],
+        sampling_overrides=dict(raw.get("sampling", {})),
+        default_thinking_level=level,
+    )
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False

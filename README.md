@@ -1,0 +1,152 @@
+# LocalLLMax
+
+A local, OpenAI-compatible endpoint that lets several harnesses (chat UIs, coding agents)
+hold long conversations with a local model whose working window is kept small. See
+[issue #1](https://github.com/Kevinwen1999/LocalLLMax/issues/1) for the spec,
+`GLOSSARY.md` for the vocabulary and `docs/adr/` for the decisions.
+
+## Setup (Windows)
+
+1. Python 3.12+ and the project:
+
+   ```powershell
+   py -3.13 -m venv .venv
+   .\.venv\Scripts\python -m pip install -e ".[dev]"
+   ```
+
+2. The pinned llama.cpp build. Use CUDA 12.4 unless your driver supports CUDA 13.5
+   (check with `nvidia-smi`):
+
+   ```powershell
+   mkdir tools\llama.cpp\b12835; cd tools\llama.cpp\b12835
+   gh release download b12835 --repo ggml-org/llama.cpp `
+     --pattern llama-b12835-bin-win-cuda-12.4-x64.zip --pattern cudart-llama-bin-win-cuda-12.4-x64.zip
+   Expand-Archive llama-b12835-bin-win-cuda-12.4-x64.zip .; Expand-Archive cudart-llama-bin-win-cuda-12.4-x64.zip .
+   ```
+
+3. Models, at the paths `localllmax.toml` names (LM Studio's model folder by default):
+   Qwen3.8-27B Q4_K_M (main), Qwen3.5-4B Q6_K (worker) and nomic-embed-text v1.5 Q8_0
+   (embeddings), all GGUF.
+
+4. Set `gpu` in each `[upstream.*.launch]` table to a substring of your GPU's name as
+   `nvidia-smi -L` prints it.
+
+## Run
+
+```powershell
+.\.venv\Scripts\python -m localllmax up      # all llama-servers, each pinned to its GPU, then the proxy
+.\.venv\Scripts\python -m localllmax serve   # only the proxy, when the servers are already running
+```
+
+Point a harness at `http://127.0.0.1:4000/v1` (any API key) and pick a model from
+`/v1/models`, e.g. `qwen3.8-passthrough`. Harnesses that speak only Anthropic's API (Claude
+Code style) use `http://127.0.0.1:4000` as their base URL and get `/v1/messages`, for
+passthrough profiles only. Server logs go to `logs/`.
+
+`curl http://127.0.0.1:4000/health` says when everything is ready. It answers 200 once every
+llama-server has loaded its model, and 503 until then, naming each one as `ok`, `loading` or
+`unreachable`. If `up` reports a port already in use, a llama-server from an earlier run (or LM
+Studio's own server) still holds it. Stop it with `Stop-Process -Name llama-server`, or by
+stopping LM Studio's server, and run `up` again.
+
+### Managed conversations
+
+With `qwen3.8-managed` (or `qwen3.8-fast`, the same with thinking off), the proxy keeps the
+conversation itself. The harness still sends its whole history; the proxy records each turn
+word for word (thinking included) in `data/localllmax.db` and builds the prompt from that
+record, so each turn reuses the engine's cache even when the harness drops the thinking from
+its copy.
+
+The proxy recognises the conversation from the history: the stored conversation it extends.
+Editing or regenerating an earlier message starts a **branch** there, which shares the
+history before that point. Chat UIs need no setup for this. A harness can instead name the
+conversation with an `X-Conversation-Id` header, which then always wins; every managed
+response carries the header with the conversation's id.
+
+Admin API, on the same listener:
+
+```powershell
+curl http://127.0.0.1:4000/admin/global-memory                      # read the global memory
+curl -X PUT http://127.0.0.1:4000/admin/global-memory -H "Content-Type: application/json" `
+  -d '{"text": "Prefers Python. Works on Windows."}'                 # replace it
+curl http://127.0.0.1:4000/admin/conversations                      # conversations, with each branch's parent
+curl http://127.0.0.1:4000/admin/conversations/<id>                 # one conversation, with its summary and core memory
+curl http://127.0.0.1:4000/admin/conversations/<id>/snapshots       # its summary and core memory after each compaction
+curl http://127.0.0.1:4000/admin/conversations/<id>/transcript      # its transcript
+curl -X POST http://127.0.0.1:4000/admin/background/wait            # wait until compaction has finished
+```
+
+The global memory reaches every managed conversation after its system prompt. Editing it
+costs each conversation one full reprocess on its next turn.
+
+Long conversations are **compacted**: once a conversation's prompt passes
+`[managed] compaction_trigger_tokens` (24K), the worker model folds its oldest turns into the
+conversation's summary, in the background after the reply, until the prompt is about
+`compaction_target_tokens` (16K). The transcript keeps every message; the next turn pays one
+full reprocess, and later turns reuse the cache again.
+
+At each compaction the worker also keeps the conversation's **core memory** up to date: the
+durable facts (names, decisions, constraints, preferences) from the turns it folds. It adds new
+facts, updates a fact the conversation has changed and deletes one it retracted. Core memory
+sits in the system prompt between the global memory and the summary.
+
+A branch of a compacted conversation starts from the parent's latest snapshot at or before the
+branch point, so it never inherits facts or summary from turns it doesn't share, and it
+compacts forward from there on its own. Its snapshots list starts with copies of the parent's
+snapshots up to that one.
+
+## Test
+
+```powershell
+.\.venv\Scripts\python -m ruff check src tests evals
+.\.venv\Scripts\python -m mypy
+.\.venv\Scripts\python -m pytest -q
+```
+
+CI runs the same three checks on every push (`.github/workflows/checks.yml`). To run them
+before each commit as well, enable the repo's hook once per clone:
+`git config core.hooksPath .githooks`. Reviews apply `CODING_STANDARDS.md`.
+
+## Runtime eval (real hardware)
+
+With `up` running:
+
+```powershell
+.\.venv\Scripts\python -m evals.runtime                       # conversations, verification checks, long generations
+.\.venv\Scripts\python -m evals.runtime --only-long --long-runs 20   # just decode speed and the MTP garbage check
+```
+
+To compare decode speed with and without MTP, run the eval once with each `mtp` setting
+in `[upstream.main.launch]`, restarting `up` in between. Each report records which setting
+was configured and whether drafting was active.
+
+Reports go to `evals/reports/`; findings are written up in `docs/research/`.
+
+## Recall eval (real hardware)
+
+How much of a long conversation the model still knows after compaction. It replays scripted
+coding and research conversations that plant facts early, push them through several
+compactions with long pastes, change one and retract another, and then ask about each one.
+It also runs a LongMemEval subset through the managed profile. The main model grades every
+answer with LongMemEval's judge prompts. The report gives recall per profile, per fact type
+and per number of compactions, beside time to first token and cache-hit %, and lists every
+miss with the question and the answer given.
+
+LongMemEval's data (277 MB, MIT licence) goes in `data/longmemeval/`:
+
+```powershell
+curl -L -o data/longmemeval/longmemeval_s_cleaned.json `
+  https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json
+```
+
+With `up` running (and the same `--config` as `up`):
+
+```powershell
+.\.venv\Scripts\python -m evals.recall                          # every profile, plus 6 LongMemEval questions
+.\.venv\Scripts\python -m evals.recall --longmemeval 0 --profiles qwen3.8-managed   # planted facts only
+.\.venv\Scripts\python -m evals.recall --skip-planted --longmemeval 30              # a bigger LongMemEval subset
+```
+
+Each LongMemEval question feeds about 125K tokens of chat history through compaction, which
+takes several minutes. The eval's conversations are stored like any others, so point `up` at a
+config with its own `[store] path` to keep them out of your own.
