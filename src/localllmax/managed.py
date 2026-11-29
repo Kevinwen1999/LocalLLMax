@@ -1,36 +1,55 @@
 """Managed conversations: the proxy, not the harness, decides what reaches the model.
 
-The harness resends its whole history each turn. The proxy finds the new messages at its end,
-then builds the prompt from the conversation's transcript instead, in the append-only layout
-of ADR 0002: the system prompt with the global memory after it, then every earlier turn with
-its thinking exactly as generated, then the new messages. (Core memory and the summary have
-reserved places between the global memory and the turns; they arrive with compaction.)
+The harness resends its whole history each turn. The proxy works out which conversation it
+continues: the one an X-Conversation-Id header names, or else the stored conversation whose
+messages are the longest prefix of the history. A history that matches a conversation up to
+some message and then differs (an edited or regenerated message) starts a branch there.
+
+The prompt is then built from the transcript, in the append-only layout of ADR 0002: the
+system prompt with the global memory after it, then every earlier turn with its thinking
+exactly as generated, then the new messages. (Core memory and the summary have reserved
+places between the global memory and the turns; they arrive with compaction.)
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import uuid
 from typing import Any
 
 import httpx
 
 from localllmax.replies import first_choice
-from localllmax.store import Store
+from localllmax.store import PrefixMatch, Store
 
 
 class ConversationMismatch(ValueError):
-    """The harness's history doesn't continue the stored conversation."""
+    """The harness's history doesn't continue the conversation its header names."""
 
 
 class ManagedTurn:
     """One request in a managed conversation: the prompt the engine sees, and the recording of
     the harness's new messages with the reply, once that reply is complete."""
 
-    def __init__(self, store: Store, conversation_id: str, prompt: list[dict[str, Any]], new: list[dict[str, Any]]):
+    def __init__(
+        self,
+        store: Store,
+        conversation_id: str,
+        prompt: list[dict[str, Any]],
+        new: list[tuple[dict[str, Any], str]],
+        history_hash: str,
+        *,
+        branch_of: tuple[str, int] | None = None,
+    ) -> None:
         self._store = store
         self.conversation_id = conversation_id
         self.prompt = prompt
+        # The harness's new messages, each with its prefix hash (none when regenerating a reply).
         self._new = new
+        # The prefix hash of the whole history the reply follows.
+        self._history_hash = history_hash
+        self._branch_of = branch_of
         self._streamed = StreamedMessage()
 
     def observe(self, event: dict[str, Any]) -> None:
@@ -49,22 +68,82 @@ class ManagedTurn:
             self._record(message)
 
     def _record(self, reply: dict[str, Any]) -> None:
-        self._store.append(self.conversation_id, [*self._new, reply])
+        # A new conversation or branch is only created now, so a failed turn leaves nothing behind.
+        rows = [*self._new, (reply, _chain(self._history_hash, reply))]
+        self._store.append(self.conversation_id, rows, branch_of=self._branch_of)
 
 
-def plan_turn(store: Store, conversation_id: str, messages: list[dict[str, Any]]) -> ManagedTurn:
-    stored = store.transcript(conversation_id) or []
-    if len(messages) <= len(stored) or any(
-        _as_harness_sees_it(kept) != _as_harness_sees_it(sent) for kept, sent in zip(stored, messages)
-    ):
-        raise ConversationMismatch(
-            f"The messages don't continue conversation {conversation_id!r}: its {len(stored)} stored "
-            "messages must be a prefix of them, followed by at least one new message."
-        )
-    new = messages[len(stored):]
+def plan_turn(store: Store, messages: list[dict[str, Any]], conversation_id: str | None) -> ManagedTurn:
+    """The turn this history makes: in the conversation the header names, or else in the one
+    it continues, a branch of the one it diverges from, or a new conversation."""
+    hashes = _prefix_hashes(messages)
+    if conversation_id is not None:
+        stored = store.transcript(conversation_id) or []
+        if len(messages) <= len(stored) or _shared_length(stored, messages) < len(stored):
+            raise ConversationMismatch(
+                f"The messages don't continue conversation {conversation_id!r}: its {len(stored)} stored "
+                "messages must be a prefix of them, followed by at least one new message."
+            )
+        return _turn(store, conversation_id, stored, messages, hashes)
+
+    matches = store.prefix_matches(hashes)
+    continued = _longest([m for m in matches if m.shared == m.length < len(messages)])
+    if continued is not None:
+        stored = store.transcript(continued.conversation_id) or []
+        return _turn(store, continued.conversation_id, stored, messages, hashes)
+    # Sharing only a system prompt doesn't make a branch: unrelated chats often share one.
+    first_user = next((i for i, m in enumerate(messages) if m.get("role") != "system"), len(messages))
+    diverged = _longest([m for m in matches if m.shared > first_user])
+    new_id = f"c-{uuid.uuid4().hex[:16]}"
+    if diverged is None:
+        return _turn(store, new_id, [], messages, hashes)
+    shared = (store.transcript(diverged.conversation_id) or [])[: diverged.shared]
+    return _turn(store, new_id, shared, messages, hashes, branch_of=(diverged.conversation_id, diverged.shared))
+
+
+def _turn(
+    store: Store,
+    conversation_id: str,
+    stored: list[dict[str, Any]],
+    messages: list[dict[str, Any]],
+    hashes: list[str],
+    *,
+    branch_of: tuple[str, int] | None = None,
+) -> ManagedTurn:
+    new = list(zip(messages[len(stored):], hashes[len(stored):]))
     # The stored copies, not the harness's: they keep each reply's thinking word for word.
-    prompt = _with_global_memory([*stored, *new], store.global_memory())
-    return ManagedTurn(store, conversation_id, prompt, new)
+    prompt = _with_global_memory([*stored, *(m for m, _ in new)], store.global_memory())
+    return ManagedTurn(store, conversation_id, prompt, new, hashes[-1] if hashes else "", branch_of=branch_of)
+
+
+def _longest(matches: list[PrefixMatch]) -> PrefixMatch | None:
+    """The match sharing the most messages; among equals, the oldest conversation (matches
+    come oldest first), where a prefix copied into its branches began."""
+    best = None
+    for match in matches:
+        if best is None or match.shared > best.shared:
+            best = match
+    return best
+
+
+def _shared_length(stored: list[dict[str, Any]], messages: list[dict[str, Any]]) -> int:
+    for i, (kept, sent) in enumerate(zip(stored, messages)):
+        if _as_harness_sees_it(kept) != _as_harness_sees_it(sent):
+            return i
+    return min(len(stored), len(messages))
+
+
+def _prefix_hashes(messages: list[dict[str, Any]]) -> list[str]:
+    """Hash i fingerprints messages 0..i as a harness would echo them."""
+    hashes: list[str] = []
+    for message in messages:
+        hashes.append(_chain(hashes[-1] if hashes else "", message))
+    return hashes
+
+
+def _chain(previous: str, message: dict[str, Any]) -> str:
+    canonical = json.dumps(_as_harness_sees_it(message), sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(f"{previous}|{canonical}".encode()).hexdigest()
 
 
 async def count_prompt_tokens(client: httpx.AsyncClient, engine_url: str, body: dict[str, Any]) -> int:

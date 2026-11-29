@@ -70,3 +70,9 @@ async def proxy(tmp_path: Path, engine: FakeLlamaServer) -> AsyncIterator[httpx.
     """A proxy backed by the fake engine."""
     async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app())) as client:
         yield client
+
+
+@pytest.fixture
+async def managed(tmp_path: Path, engine: FakeLlamaServer) -> AsyncIterator[httpx.AsyncClient]:
+    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=MANAGED_CONFIG) as client:
+        yield client

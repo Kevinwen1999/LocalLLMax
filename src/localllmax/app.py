@@ -96,17 +96,19 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         )
 
     async def start_managed_turn(
-        api: Api, conversation_id: str, messages: list[dict[str, Any]], body: dict[str, Any], upstream_url: str
+        api: Api, conversation_id: str | None, messages: list[dict[str, Any]], body: dict[str, Any], upstream_url: str
     ) -> ManagedTurn | Response:
         """The managed turn for this request, or the error response that refuses it."""
         try:
-            turn = plan_turn(store, conversation_id, messages)
+            turn = plan_turn(store, messages, conversation_id)
         except ConversationMismatch as exc:
             return api.error(409, "conversation_mismatch", str(exc), param="messages")
         try:
             prompt_tokens = await count_prompt_tokens(client, upstream_url, {**body, "messages": turn.prompt})
         except httpx.TransportError as exc:
             return upstream_unavailable(api, upstream_url, exc)
+        except httpx.HTTPStatusError as exc:
+            return relay_engine_error(api, exc.response.status_code, exc.response.content)
         window = config.managed.window_tokens
         if prompt_tokens > window:
             # Trimming the history wouldn't help: the proxy builds the prompt from the transcript.
@@ -114,7 +116,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 400,
                 "context_length_exceeded",
                 f"This managed conversation's prompt is {prompt_tokens} tokens, over its {window}-token window. "
-                f"Until compaction is supported, continue in a new conversation (a new {CONVERSATION_HEADER}).",
+                "Until compaction is supported, continue in a new conversation.",
                 param="messages",
             )
         return turn
@@ -145,15 +147,10 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 param="model",
             )
 
-        conversation_id = None
-        if profile.kind == "managed":
-            conversation_id = request.headers.get(CONVERSATION_HEADER, "").strip()
-            if not conversation_id:
-                return api.error(
-                    400,
-                    "conversation_id_required",
-                    f"{model!r} is a managed profile: send an {CONVERSATION_HEADER} header naming the conversation.",
-                )
+        managed = profile.kind == "managed"
+        # Names the conversation outright; without it, the history itself is matched.
+        conversation_id = request.headers.get(CONVERSATION_HEADER, "").strip() or None
+        if managed:
             if not isinstance(body.get("messages"), list) or not all(isinstance(m, dict) for m in body["messages"]):
                 return api.error(400, "invalid_messages", "`messages` must be a list of message objects.", param="messages")
 
@@ -167,7 +164,8 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         await hold.acquire()
         upstream_body = prepared.body
         turn = None
-        if conversation_id is not None:
+        reply_headers: dict[str, str] = {}
+        if managed:
             # Planned while holding the slot, so two requests can't both extend the same transcript.
             started = await start_managed_turn(api, conversation_id, body["messages"], prepared.body, upstream_url)
             if isinstance(started, Response):
@@ -175,6 +173,8 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 return started
             turn = started
             upstream_body = {**prepared.body, "messages": turn.prompt}
+            # So a harness that sent no header can name the conversation from now on.
+            reply_headers[CONVERSATION_HEADER] = turn.conversation_id
 
         upstream_request = client.build_request("POST", f"{upstream_url}{api.path}", json=upstream_body)
         usage = UsageWatcher(profile.name)
@@ -195,7 +195,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             usage.log()
             if prepared.thinking_on:
                 ThinkingWatcher(config.thinking, profile.name, prepared).observe_completion(payload)
-            return Response(reply.content, media_type="application/json")
+            return Response(reply.content, media_type="application/json", headers=reply_headers)
 
         try:
             reply = await client.send(upstream_request, stream=True)
@@ -251,7 +251,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
 
         # The background release covers a client that disconnects before the relay starts.
         return StreamingResponse(
-            relay(), media_type="text/event-stream", background=BackgroundTask(hold.release)
+            relay(), media_type="text/event-stream", headers=reply_headers, background=BackgroundTask(hold.release)
         )
 
     async def chat_completions(request: Request) -> Response:

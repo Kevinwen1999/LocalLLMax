@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -10,54 +9,9 @@ import httpx
 import pytest
 
 from tests.conftest import MANAGED_CONFIG, make_proxy
+from tests.conversations import ASK, SYSTEM, completion, send, transcript
 from tests.fakes import FakeLlamaServer
 from tests.samples import ENGINE_OVERFLOW
-
-SYSTEM = {"role": "system", "content": "You are a coding assistant."}
-ASK = {"role": "user", "content": "Which database should the CLI use?"}
-
-
-def completion(content: str, reasoning: str, completion_id: str = "chatcmpl-1") -> dict[str, Any]:
-    return {
-        "id": completion_id,
-        "object": "chat.completion",
-        "choices": [
-            {
-                "index": 0,
-                "finish_reason": "stop",
-                "message": {"role": "assistant", "content": content, "reasoning_content": reasoning},
-            }
-        ],
-    }
-
-
-@pytest.fixture
-async def managed(tmp_path: Path, engine: FakeLlamaServer) -> AsyncIterator[httpx.AsyncClient]:
-    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=MANAGED_CONFIG) as client:
-        yield client
-
-
-async def send(
-    proxy: httpx.AsyncClient,
-    conversation_id: str,
-    messages: list[dict[str, Any]],
-    *,
-    model: str = "qwen3.8-managed",
-    **extra: Any,
-) -> httpx.Response:
-    return await proxy.post(
-        "/v1/chat/completions",
-        headers={"X-Conversation-Id": conversation_id},
-        json={"model": model, "messages": messages, **extra},
-    )
-
-
-async def transcript(proxy: httpx.AsyncClient, conversation_id: str) -> list[dict[str, Any]]:
-    response = await proxy.get(f"/admin/conversations/{conversation_id}/transcript")
-    assert response.status_code == 200
-    messages: list[dict[str, Any]] = response.json()["messages"]
-    return messages
-
 
 async def test_a_managed_turn_reaches_the_engine_and_is_kept_in_the_transcript(
     managed: httpx.AsyncClient, engine: FakeLlamaServer
@@ -237,16 +191,6 @@ async def test_the_fast_profile_runs_managed_with_thinking_off(
     assert (await transcript(managed, "fast-1"))[-1]["content"] == "SQLite."
 
 
-async def test_a_managed_request_without_a_conversation_id_is_refused(
-    managed: httpx.AsyncClient, engine: FakeLlamaServer
-) -> None:
-    response = await managed.post("/v1/chat/completions", json={"model": "qwen3.8-managed", "messages": [ASK]})
-
-    assert response.status_code == 400
-    assert "X-Conversation-Id" in response.json()["error"]["message"]
-    assert engine.requests == []
-
-
 async def test_a_history_that_does_not_continue_the_conversation_is_refused(
     managed: httpx.AsyncClient, engine: FakeLlamaServer
 ) -> None:
@@ -296,7 +240,7 @@ async def test_a_prompt_over_the_managed_window_is_refused_before_generating(
     error = refused.json()["error"]
     assert error["code"] == "context_length_exceeded"
     assert "40-token window" in error["message"]
-    assert "X-Conversation-Id" in error["message"]  # trimming wouldn't help; a new conversation does
+    assert "new conversation" in error["message"]  # trimming wouldn't help; a new conversation does
     assert len(engine.requests) == 1
     assert len(kept) == 3
 

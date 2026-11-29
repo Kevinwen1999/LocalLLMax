@@ -46,10 +46,16 @@ passthrough profiles only. Server logs go to `logs/`.
 ### Managed conversations
 
 With `qwen3.8-managed` (or `qwen3.8-fast`, the same with thinking off), the proxy keeps the
-conversation itself. Send an `X-Conversation-Id` header naming it on every request. The
-harness still sends its whole history; the proxy records each turn word for word (thinking
-included) in `data/localllmax.db` and builds the prompt from that record, so each turn
-reuses the engine's cache even when the harness drops the thinking from its copy.
+conversation itself. The harness still sends its whole history; the proxy records each turn
+word for word (thinking included) in `data/localllmax.db` and builds the prompt from that
+record, so each turn reuses the engine's cache even when the harness drops the thinking from
+its copy.
+
+The proxy recognises the conversation from the history: the stored conversation it extends.
+Editing or regenerating an earlier message starts a **branch** there, which shares the
+history before that point. Chat UIs need no setup for this. A harness can instead name the
+conversation with an `X-Conversation-Id` header, which then always wins; every managed
+response carries the header with the conversation's id.
 
 Admin API, on the same listener:
 
@@ -57,7 +63,9 @@ Admin API, on the same listener:
 curl http://127.0.0.1:4000/admin/global-memory                      # read the global memory
 curl -X PUT http://127.0.0.1:4000/admin/global-memory -H "Content-Type: application/json" `
   -d '{"text": "Prefers Python. Works on Windows."}'                 # replace it
-curl http://127.0.0.1:4000/admin/conversations/<id>/transcript      # a conversation's transcript
+curl http://127.0.0.1:4000/admin/conversations                      # conversations, with each branch's parent
+curl http://127.0.0.1:4000/admin/conversations/<id>                 # one conversation
+curl http://127.0.0.1:4000/admin/conversations/<id>/transcript      # its transcript
 ```
 
 The global memory reaches every managed conversation after its system prompt. Editing it

@@ -1,29 +1,62 @@
-"""The SQLite store: managed conversations' transcripts and the global memory."""
+"""The SQLite store: managed conversations' transcripts, their branches, and the global memory."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    -- A branch shares its parent's first branch_point messages (copied into its own transcript).
+    parent_id TEXT REFERENCES conversations(id),
+    branch_point INTEGER
 );
 -- Every message of a conversation, word for word (reasoning included), as JSON.
+-- prefix_hash fingerprints the messages up to and including this one, so the longest stored
+-- prefix of an incoming history is one indexed lookup.
 CREATE TABLE IF NOT EXISTS transcript (
     conversation_id TEXT NOT NULL REFERENCES conversations(id),
     seq INTEGER NOT NULL,
     message TEXT NOT NULL,
+    prefix_hash TEXT,
     PRIMARY KEY (conversation_id, seq)
 );
+CREATE INDEX IF NOT EXISTS transcript_prefix_hash ON transcript (prefix_hash);
 CREATE TABLE IF NOT EXISTS global_memory (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     text TEXT NOT NULL
 );
 """
+
+# Columns added after the first release, for stores created before them. Older transcript rows
+# have no prefix hash and so never prefix-match; their conversations still continue by header.
+_ADDED_COLUMNS = {
+    "conversations": {"parent_id": "TEXT REFERENCES conversations(id)", "branch_point": "INTEGER"},
+    "transcript": {"prefix_hash": "TEXT"},
+}
+
+
+@dataclass(frozen=True)
+class ConversationInfo:
+    id: str
+    created_at: str
+    parent_id: str | None
+    branch_point: int | None
+    message_count: int
+
+
+@dataclass(frozen=True)
+class PrefixMatch:
+    """A stored conversation whose first `shared` messages match an incoming history."""
+
+    conversation_id: str
+    shared: int
+    length: int
 
 
 class Store:
@@ -34,30 +67,93 @@ class Store:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.execute("PRAGMA foreign_keys = ON")
+        self._add_missing_columns()
         self._db.executescript(_SCHEMA)
+
+    def _add_missing_columns(self) -> None:
+        for table, columns in _ADDED_COLUMNS.items():
+            existing = {row[1] for row in self._db.execute(f"PRAGMA table_info({table})")}
+            if not existing:
+                continue  # a new store: the schema creates the table whole
+            for column, definition in columns.items():
+                if column not in existing:
+                    self._db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     def close(self) -> None:
         self._db.close()
 
     def transcript(self, conversation_id: str) -> list[dict[str, Any]] | None:
         """The conversation's messages in order, or None if there is no such conversation."""
-        if not self._db.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)).fetchone():
+        if self.conversation(conversation_id) is None:
             return None
         rows = self._db.execute(
             "SELECT message FROM transcript WHERE conversation_id = ? ORDER BY seq", (conversation_id,)
         )
         return [json.loads(message) for (message,) in rows]
 
-    def append(self, conversation_id: str, messages: list[dict[str, Any]]) -> None:
-        """Add messages to the end of a conversation's transcript, creating the conversation if needed."""
+    def conversation(self, conversation_id: str) -> ConversationInfo | None:
+        rows = self._conversation_rows("WHERE c.id = ?", (conversation_id,))
+        return rows[0] if rows else None
+
+    def conversations(self) -> list[ConversationInfo]:
+        """Every conversation, oldest first."""
+        return self._conversation_rows("", ())
+
+    def _conversation_rows(self, where: str, params: tuple[Any, ...]) -> list[ConversationInfo]:
+        rows = self._db.execute(
+            "SELECT c.id, c.created_at, c.parent_id, c.branch_point,"
+            " (SELECT COUNT(*) FROM transcript t WHERE t.conversation_id = c.id)"
+            f" FROM conversations c {where} ORDER BY c.rowid",
+            params,
+        )
+        return [ConversationInfo(*row) for row in rows]
+
+    def prefix_matches(self, prefix_hashes: list[str]) -> list[PrefixMatch]:
+        """For each conversation sharing a prefix with the history these hashes fingerprint
+        (hash i covers messages 0..i), how much it shares; oldest conversation first."""
+        if not prefix_hashes:
+            return []
+        marks = ",".join("?" * len(prefix_hashes))
+        rows = self._db.execute(
+            "SELECT t.conversation_id, MAX(t.seq) + 1,"
+            " (SELECT COUNT(*) FROM transcript a WHERE a.conversation_id = t.conversation_id)"
+            " FROM transcript t JOIN conversations c ON c.id = t.conversation_id"
+            f" WHERE t.prefix_hash IN ({marks}) GROUP BY t.conversation_id ORDER BY MIN(c.rowid)",
+            prefix_hashes,
+        )
+        return [PrefixMatch(*row) for row in rows]
+
+    def append(
+        self,
+        conversation_id: str,
+        rows: list[tuple[dict[str, Any], str]],
+        *,
+        branch_of: tuple[str, int] | None = None,
+    ) -> None:
+        """Add (message, prefix hash) rows to the end of a conversation's transcript, creating
+        the conversation if needed. A new branch first copies its parent's shared messages."""
         with self._db:
-            self._db.execute("INSERT OR IGNORE INTO conversations (id) VALUES (?)", (conversation_id,))
+            created = self._db.execute(
+                "INSERT OR IGNORE INTO conversations (id, parent_id, branch_point) VALUES (?, ?, ?)",
+                (conversation_id, *(branch_of or (None, None))),
+            ).rowcount
+            if created and branch_of is not None:
+                parent_id, branch_point = branch_of
+                self._db.execute(
+                    "INSERT INTO transcript (conversation_id, seq, message, prefix_hash)"
+                    " SELECT ?, seq, message, prefix_hash FROM transcript"
+                    " WHERE conversation_id = ? AND seq < ? ORDER BY seq",
+                    (conversation_id, parent_id, branch_point),
+                )
             (start,) = self._db.execute(
                 "SELECT COUNT(*) FROM transcript WHERE conversation_id = ?", (conversation_id,)
             ).fetchone()
             self._db.executemany(
-                "INSERT INTO transcript (conversation_id, seq, message) VALUES (?, ?, ?)",
-                [(conversation_id, start + i, json.dumps(m, ensure_ascii=False)) for i, m in enumerate(messages)],
+                "INSERT INTO transcript (conversation_id, seq, message, prefix_hash) VALUES (?, ?, ?, ?)",
+                [
+                    (conversation_id, start + i, json.dumps(message, ensure_ascii=False), prefix_hash)
+                    for i, (message, prefix_hash) in enumerate(rows)
+                ],
             )
 
     def global_memory(self) -> str:

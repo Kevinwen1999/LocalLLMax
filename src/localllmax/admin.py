@@ -1,9 +1,10 @@
-"""The operator's admin API, on the proxy's own localhost listener: edit the global memory and
-read a managed conversation's transcript."""
+"""The operator's admin API, on the proxy's own localhost listener: edit the global memory, and
+inspect managed conversations (their branches and transcripts)."""
 
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -26,6 +27,16 @@ def admin_routes(store: Store) -> list[Route]:
         store.set_global_memory(body["text"])
         return JSONResponse({"text": store.global_memory()})
 
+    async def list_conversations(request: Request) -> JSONResponse:
+        return JSONResponse({"conversations": [asdict(info) for info in store.conversations()]})
+
+    async def get_conversation(request: Request) -> JSONResponse:
+        conversation_id = request.path_params["conversation_id"]
+        info = store.conversation(conversation_id)
+        if info is None:
+            return JSONResponse({"error": f"No conversation {conversation_id!r}."}, status_code=404)
+        return JSONResponse(asdict(info))
+
     async def get_transcript(request: Request) -> JSONResponse:
         conversation_id = request.path_params["conversation_id"]
         messages = store.transcript(conversation_id)
@@ -36,5 +47,8 @@ def admin_routes(store: Store) -> list[Route]:
     return [
         Route("/admin/global-memory", get_global_memory, methods=["GET"]),
         Route("/admin/global-memory", put_global_memory, methods=["PUT"]),
+        Route("/admin/conversations", list_conversations, methods=["GET"]),
+        # Before the bare id route, whose path parameter would otherwise swallow "/transcript".
         Route("/admin/conversations/{conversation_id:path}/transcript", get_transcript, methods=["GET"]),
+        Route("/admin/conversations/{conversation_id:path}", get_conversation, methods=["GET"]),
     ]
