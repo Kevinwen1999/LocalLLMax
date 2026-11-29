@@ -113,9 +113,12 @@ def plan_turn(store: Store, messages: list[dict[str, Any]], conversation_id: str
     if diverged is None:
         return _turn(store, new_id, [], messages, hashes)
     shared = (store.transcript(diverged.conversation_id) or [])[: diverged.shared]
-    branch_of = BranchPoint(diverged.conversation_id, diverged.shared)
-    view = store.branch_view(branch_of)
-    return _turn(store, new_id, shared, messages, hashes, view=view, branch_of=branch_of)
+    # The branch starts from the parent's latest snapshot at or before the branch point, so its
+    # summary and core memory hold only messages it shares. The view must also start at one of
+    # the branch's own messages: regenerating a reply adds none after the branch point.
+    start = store.latest_snapshot_view(diverged.conversation_id, starting_by=min(diverged.shared, len(messages) - 1))
+    branch_of = BranchPoint(diverged.conversation_id, diverged.shared, start)
+    return _turn(store, new_id, shared, messages, hashes, view=start, branch_of=branch_of)
 
 
 def _view_of(store: Store, conversation_id: str) -> CompactedView:

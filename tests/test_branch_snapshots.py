@@ -15,6 +15,9 @@ from tests.compacting import (
     fold_reply,
     question,
     snapshots,
+    step,
+    step_reply,
+    step_result,
     thinking,
     update,
     wait_for_background,
@@ -141,3 +144,24 @@ async def test_branching_leaves_the_parent_unchanged(
 
     assert (await conversation_details(proxy, parent), await snapshots(proxy, parent)) == before
     assert before[0]["core_memory"] == [POSTGRES, NAME]
+
+
+async def test_regenerating_a_step_right_after_a_compaction_cut_keeps_the_steps_before_it_in_view(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    worker.reply_json(fold_reply(SUMMARY))
+    # An agent turn compacted after its fourth step, through step 3: the view starts at step 3.
+    history: list[dict[str, Any]] = [SYSTEM, question(1)]
+    for k in range(1, 5):
+        engine.reply_json(step_reply(k))
+        await send(proxy, None, history)
+        history += [step(k), step_result(k)]
+    await wait_for_background(proxy)
+
+    # Regenerate step 3: the branch shares everything before it, and nothing after the cut.
+    engine.reply_json(step_reply(3))
+    branch = conversation_of(await send(proxy, None, history[:6]))
+
+    prompt = engine.requests[-1]["messages"]
+    assert prompt[1] == question(1) and prompt[-1] == step_result(2)
+    assert (await conversation_details(proxy, branch))["compacted_through"] == 0

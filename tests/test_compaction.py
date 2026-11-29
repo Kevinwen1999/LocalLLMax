@@ -16,6 +16,9 @@ from tests.compacting import (
     fold_reply,
     question,
     snapshots,
+    step,
+    step_reply,
+    step_result,
     thinking,
     wait_for_background,
 )
@@ -165,27 +168,6 @@ async def test_a_summary_the_worker_cannot_write_leaves_the_conversation_as_it_w
     assert engine.requests[4]["messages"][1] == question(1)  # still in view
     # The next turn tries again, and succeeds.
     assert (await conversation_details(proxy, conversation))["summary"] == SUMMARY
-
-
-def step(k: int) -> dict[str, Any]:
-    """One step of an agent turn, as the harness echoes it: a tool call, without its thinking."""
-    return {
-        "role": "assistant",
-        "content": f"Step {k} reads the next file of this project now.",
-        "tool_calls": [{"id": f"call_{k}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
-    }
-
-
-def step_result(k: int) -> dict[str, Any]:
-    return {"role": "tool", "tool_call_id": f"call_{k}", "content": f"Result {k} shows the contents of the next file."}
-
-
-def step_reply(k: int) -> dict[str, Any]:
-    return {
-        "id": f"chatcmpl-{k}",
-        "object": "chat.completion",
-        "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {**step(k), "reasoning_content": thinking(k)}}],
-    }
 
 
 async def test_a_long_agent_turn_is_compacted_between_steps_keeping_its_request_in_view(

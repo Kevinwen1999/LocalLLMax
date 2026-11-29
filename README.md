@@ -86,7 +86,8 @@ sits in the system prompt between the global memory and the summary.
 
 A branch of a compacted conversation starts from the parent's latest snapshot at or before the
 branch point, so it never inherits facts or summary from turns it doesn't share, and it
-compacts forward from there on its own.
+compacts forward from there on its own. Its snapshots list starts with copies of the parent's
+snapshots up to that one.
 
 ## Test
 

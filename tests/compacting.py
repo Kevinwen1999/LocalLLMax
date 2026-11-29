@@ -44,6 +44,27 @@ def delete(number: int) -> dict[str, Any]:
     return {"action": "delete", "id": number, "fact": ""}
 
 
+def step(k: int) -> dict[str, Any]:
+    """One step of an agent turn, as the harness echoes it: a tool call, without its thinking."""
+    return {
+        "role": "assistant",
+        "content": f"Step {k} reads the next file of this project now.",
+        "tool_calls": [{"id": f"call_{k}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+    }
+
+
+def step_result(k: int) -> dict[str, Any]:
+    return {"role": "tool", "tool_call_id": f"call_{k}", "content": f"Result {k} shows the contents of the next file."}
+
+
+def step_reply(k: int) -> dict[str, Any]:
+    return {
+        "id": f"chatcmpl-{k}",
+        "object": "chat.completion",
+        "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {**step(k), "reasoning_content": thinking(k)}}],
+    }
+
+
 async def converse(proxy: httpx.AsyncClient, engine: FakeLlamaServer, turns: range) -> str:
     """Run turns `turns` of one conversation (each answered by the fake engine); its id."""
     history: list[dict[str, Any]] = [SYSTEM]

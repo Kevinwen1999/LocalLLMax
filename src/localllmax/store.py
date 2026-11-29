@@ -72,10 +72,12 @@ class TranscriptRow(NamedTuple):
 
 @dataclass(frozen=True)
 class BranchPoint:
-    """Where a branch leaves its parent: it shares the parent's first `shared` messages."""
+    """Where a branch leaves its parent: it shares the parent's first `shared` messages, and
+    starts from `start`, the parent's compaction of them (see Store.latest_snapshot_view)."""
 
     parent_id: str
     shared: int
+    start: CompactedView
 
 
 @dataclass(frozen=True)
@@ -216,9 +218,10 @@ class Store:
         branch_of: BranchPoint | None = None,
     ) -> None:
         """Add rows to the end of a conversation's transcript, creating the conversation if
-        needed. A new branch starts with its parent's shared messages and the parent's
-        snapshots of them, and from the latest of those snapshots (see branch_view)."""
-        view = self.branch_view(branch_of) if branch_of is not None else CompactedView()
+        needed. A new branch starts with its parent's shared messages, from the view its
+        branch point names, and with copies of the parent's snapshots up to that view's, so a
+        branch of the branch finds them too."""
+        view = branch_of.start if branch_of is not None else CompactedView()
         with self._db:
             created = self._db.execute(
                 "INSERT OR IGNORE INTO conversations"
@@ -243,7 +246,7 @@ class Store:
                     "INSERT INTO snapshots (conversation_id, created_at, compacted_through, summary, core_memory)"
                     " SELECT ?, created_at, compacted_through, summary, core_memory FROM snapshots"
                     " WHERE conversation_id = ? AND compacted_through <= ? ORDER BY id",
-                    (conversation_id, branch_of.parent_id, branch_of.shared),
+                    (conversation_id, branch_of.parent_id, view.through),
                 )
             (start,) = self._db.execute(
                 "SELECT COUNT(*) FROM transcript WHERE conversation_id = ?", (conversation_id,)
@@ -274,12 +277,11 @@ class Store:
                 )
         return bool(moved)
 
-    def branch_view(self, branch_of: BranchPoint) -> CompactedView:
-        """What a branch starts from: its parent's latest snapshot at or before the branch
-        point, whose summary and core memory come only from messages the branch shares. With no
-        such snapshot, the branch starts uncompacted."""
-        taken = [s for s in self.snapshots(branch_of.parent_id) if s.compacted_through <= branch_of.shared]
-        return taken[-1].view if taken else CompactedView()
+    def latest_snapshot_view(self, conversation_id: str, *, starting_by: int) -> CompactedView:
+        """The view of the conversation's latest snapshot whose view starts at or before message
+        `starting_by`; uncompacted if there is none."""
+        early_enough = [s for s in self.snapshots(conversation_id) if s.compacted_through <= starting_by]
+        return early_enough[-1].view if early_enough else CompactedView()
 
     def snapshots(self, conversation_id: str) -> list[Snapshot]:
         """The conversation's snapshots, oldest first."""
