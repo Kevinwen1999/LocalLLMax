@@ -37,7 +37,7 @@ def streamed_reasoning(event: dict[str, Any]) -> str:
         delta = event.get("delta")
         text = delta.get("thinking") if isinstance(delta, dict) and delta.get("type") == "thinking_delta" else None
     else:
-        delta = _first_choice(event).get("delta")
+        delta = first_choice(event).get("delta")
         text = delta.get("reasoning_content") if isinstance(delta, dict) else None
     return text if isinstance(text, str) else ""
 
@@ -50,62 +50,14 @@ def whole_reasoning(payload: dict[str, Any]) -> str:
             for block in content
             if isinstance(block, dict) and block.get("type") == "thinking" and isinstance(block.get("thinking"), str)
         )
-    message = _first_choice(payload).get("message")
+    message = first_choice(payload).get("message")
     text = message.get("reasoning_content") if isinstance(message, dict) else None
     return text if isinstance(text, str) else ""
 
 
-def _first_choice(payload: dict[str, Any]) -> dict[str, Any]:
+def first_choice(payload: dict[str, Any]) -> dict[str, Any]:
     choices = payload.get("choices")
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
         return choices[0]
     return {}
 
-
-def whole_message(payload: dict[str, Any]) -> dict[str, Any] | None:
-    """The assistant message of a non-streamed Chat Completions reply, as the engine sent it."""
-    message = _first_choice(payload).get("message")
-    return message if isinstance(message, dict) else None
-
-
-class StreamedMessage:
-    """Rebuilds the assistant message from a Chat Completions stream: content, reasoning and
-    tool calls, each concatenated from its deltas."""
-
-    def __init__(self) -> None:
-        self._content: list[str] = []
-        self._reasoning: list[str] = []
-        self._tool_calls: dict[int, dict[str, Any]] = {}
-
-    def observe(self, event: dict[str, Any]) -> None:
-        delta = _first_choice(event).get("delta")
-        if not isinstance(delta, dict):
-            return
-        if isinstance(delta.get("content"), str):
-            self._content.append(delta["content"])
-        if isinstance(delta.get("reasoning_content"), str):
-            self._reasoning.append(delta["reasoning_content"])
-        for call in delta.get("tool_calls") or []:
-            if isinstance(call, dict):
-                self._add_tool_call(call)
-
-    def _add_tool_call(self, delta: dict[str, Any]) -> None:
-        call = self._tool_calls.setdefault(
-            int(delta.get("index", len(self._tool_calls))), {"type": "function", "function": {"name": "", "arguments": ""}}
-        )
-        if delta.get("id"):
-            call["id"] = delta["id"]
-        function = delta.get("function") or {}
-        call["function"]["name"] += function.get("name") or ""
-        call["function"]["arguments"] += function.get("arguments") or ""
-
-    def message(self) -> dict[str, Any]:
-        message: dict[str, Any] = {"role": "assistant", "content": "".join(self._content)}
-        if self._reasoning:
-            message["reasoning_content"] = "".join(self._reasoning)
-        if self._tool_calls:
-            message["tool_calls"] = [
-                {"id": call.get("id"), **{k: v for k, v in call.items() if k != "id"}}
-                for _, call in sorted(self._tool_calls.items())
-            ]
-        return message

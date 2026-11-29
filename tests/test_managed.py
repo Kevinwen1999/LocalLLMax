@@ -38,13 +38,25 @@ async def managed(tmp_path: Path, engine: FakeLlamaServer) -> AsyncIterator[http
 
 
 async def send(
-    proxy: httpx.AsyncClient, conversation: str, messages: list[dict[str, Any]], **extra: Any
+    proxy: httpx.AsyncClient,
+    conversation_id: str,
+    messages: list[dict[str, Any]],
+    *,
+    model: str = "qwen3.8-managed",
+    **extra: Any,
 ) -> httpx.Response:
     return await proxy.post(
         "/v1/chat/completions",
-        headers={"X-Conversation-Id": conversation},
-        json={"model": "qwen3.8-managed", "messages": messages, **extra},
+        headers={"X-Conversation-Id": conversation_id},
+        json={"model": model, "messages": messages, **extra},
     )
+
+
+async def transcript(proxy: httpx.AsyncClient, conversation_id: str) -> list[dict[str, Any]]:
+    response = await proxy.get(f"/admin/conversations/{conversation_id}/transcript")
+    assert response.status_code == 200
+    messages: list[dict[str, Any]] = response.json()["messages"]
+    return messages
 
 
 async def test_a_managed_turn_reaches_the_engine_and_is_kept_in_the_transcript(
@@ -140,8 +152,8 @@ async def test_different_conversation_ids_never_share_state(
     await send(managed, "conv-b", [SYSTEM, ASK])
 
     assert engine.requests[1]["messages"] == [SYSTEM, ASK]
-    a = (await managed.get("/admin/conversations/conv-a/transcript")).json()["messages"]
-    b = (await managed.get("/admin/conversations/conv-b/transcript")).json()["messages"]
+    a = await transcript(managed, "conv-a")
+    b = await transcript(managed, "conv-b")
     assert a[-1]["content"] == "SQLite."
     assert b[-1]["content"] == "Postgres."
     assert (await managed.get("/admin/conversations/conv-c/transcript")).status_code == 404
@@ -173,7 +185,7 @@ async def test_global_memory_follows_the_system_prompt_in_every_managed_conversa
     assert b_system["role"] == "system" and b_system["content"].endswith(GLOBAL)
     assert b_first == ASK
     # The transcript keeps the harness's own system prompt, not the composed one.
-    a = (await managed.get("/admin/conversations/conv-a/transcript")).json()["messages"]
+    a = await transcript(managed, "conv-a")
     assert a[0] == SYSTEM
 
 
@@ -201,11 +213,11 @@ async def test_transcripts_and_global_memory_survive_a_proxy_restart(
     async with make_proxy(tmp_path, upstream, config=MANAGED_CONFIG) as after:
         follow_up = {"role": "user", "content": "Still sure?"}
         await send(after, "conv-1", [SYSTEM, ASK, {"role": "assistant", "content": "SQLite."}, follow_up])
-        transcript = (await after.get("/admin/conversations/conv-1/transcript")).json()["messages"]
+        kept = await transcript(after, "conv-1")
         memory = (await after.get("/admin/global-memory")).json()["text"]
 
     assert memory == GLOBAL
-    assert [m["content"] for m in transcript] == [SYSTEM["content"], ASK["content"], "SQLite.", "Still sure?", "Yes."]
+    assert [m["content"] for m in kept] == [SYSTEM["content"], ASK["content"], "SQLite.", "Still sure?", "Yes."]
     # The restarted proxy rebuilt the history from the stored transcript, thinking included.
     assert engine.requests[1]["messages"][2] == {"role": "assistant", "content": "SQLite.", "reasoning_content": "One file."}
 
@@ -216,18 +228,13 @@ async def test_the_fast_profile_runs_managed_with_thinking_off(
     engine.reply_json(completion("SQLite.", ""))
     await managed.put("/admin/global-memory", json={"text": GLOBAL})
 
-    await managed.post(
-        "/v1/chat/completions",
-        headers={"X-Conversation-Id": "fast-1"},
-        json={"model": "qwen3.8-fast", "messages": [SYSTEM, ASK]},
-    )
+    await send(managed, "fast-1", [SYSTEM, ASK], model="qwen3.8-fast")
 
     [sent] = engine.requests
     assert sent["chat_template_kwargs"] == {"enable_thinking": False}
     assert "reasoning_budget_tokens" not in sent
     assert sent["messages"][0]["content"].endswith(GLOBAL)
-    transcript = (await managed.get("/admin/conversations/fast-1/transcript")).json()["messages"]
-    assert transcript[-1]["content"] == "SQLite."
+    assert (await transcript(managed, "fast-1"))[-1]["content"] == "SQLite."
 
 
 async def test_a_managed_request_without_a_conversation_id_is_refused(
@@ -270,3 +277,60 @@ async def test_global_memory_edits_must_send_text(managed: httpx.AsyncClient) ->
     response = await managed.put("/admin/global-memory", json={"memory": "x"})
 
     assert response.status_code == 400
+
+
+async def test_a_prompt_over_the_managed_window_is_refused_before_generating(
+    tmp_path: Path, engine: FakeLlamaServer
+) -> None:
+    # The fake engine counts one token per word; the window is far below the server's context.
+    engine.reply_json(completion("SQLite.", "One file."))
+    config = MANAGED_CONFIG + "\n[managed]\nwindow_tokens = 40\n"
+    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=config) as proxy:
+        first = await send(proxy, "conv-1", [SYSTEM, ASK])
+        long_message = {"role": "user", "content": "word " * 50}
+        refused = await send(proxy, "conv-1", [SYSTEM, ASK, {"role": "assistant", "content": "SQLite."}, long_message])
+        kept = await transcript(proxy, "conv-1")
+
+    assert first.status_code == 200
+    assert refused.status_code == 400
+    error = refused.json()["error"]
+    assert error["code"] == "context_length_exceeded"
+    assert "40-token window" in error["message"]
+    assert "X-Conversation-Id" in error["message"]  # trimming wouldn't help; a new conversation does
+    assert len(engine.requests) == 1
+    assert len(kept) == 3
+
+
+async def test_a_stream_that_breaks_off_is_not_recorded_and_the_turn_can_be_resent(
+    managed: httpx.AsyncClient, engine: FakeLlamaServer
+) -> None:
+    broken = tool_call_stream()[:3] + [{"error": {"code": 500, "message": "slot crashed"}}]
+    engine.reply_stream(broken)
+    engine.reply_json(completion("SQLite.", "One file."))
+
+    await send(managed, "conv-1", [SYSTEM, ASK], stream=True)
+    resent = await send(managed, "conv-1", [SYSTEM, ASK])
+
+    assert resent.status_code == 200
+    assert [m["role"] for m in await transcript(managed, "conv-1")] == ["system", "user", "assistant"]
+
+
+async def test_harness_echo_differences_still_continue_the_conversation(
+    managed: httpx.AsyncClient, engine: FakeLlamaServer
+) -> None:
+    engine.reply_stream(tool_call_stream())
+    engine.reply_json(completion("Two tables.", "Read it."))
+    await send(managed, "conv-1", [SYSTEM, ASK], stream=True)
+
+    # Re-serialised arguments, no tool-call id, and the reasoning dropped.
+    echoed_call = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"type": "function", "function": {"name": "read_file", "arguments": '{"path":"schema.sql"}'}}],
+    }
+    tool_result = {"role": "tool", "tool_call_id": "call_1", "content": "CREATE TABLE ..."}
+    response = await send(managed, "conv-1", [{**SYSTEM, "content": SYSTEM["content"] + "\n"}, ASK, echoed_call, tool_result])
+
+    assert response.status_code == 200
+    # The engine still sees the stored reply, with its thinking and original arguments.
+    assert engine.requests[1]["messages"][2]["reasoning_content"] == "I should check the schema first."

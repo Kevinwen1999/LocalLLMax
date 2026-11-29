@@ -60,12 +60,17 @@ ctx_size = 2048
 embeddings = true
 extra_args = ["--batch-size", "2048", "--ubatch-size", "2048"]
 
-# Thinking levels: reasoning budget in tokens ("off" disables thinking). A harness picks a
-# level with `reasoning_effort` (none/minimal -> off, low, medium, high/xhigh -> high).
 # Managed conversations (transcripts) and the global memory, in one SQLite file.
 [store]
 path = "data/localllmax.db"
 
+# A managed conversation's prompt may not grow past this many tokens; compaction will keep it
+# under. Well inside the main server's 64K context.
+[managed]
+window_tokens = 24576
+
+# Thinking levels: reasoning budget in tokens ("off" disables thinking). A harness picks a
+# level with `reasoning_effort` (none/minimal -> off, low, medium, high/xhigh -> high).
 [thinking]
 # Keep the leading space and no trailing newline: other edges tokenize differently when the
 # next turn re-renders the history, which breaks cache reuse (docs/research/runtime-eval-2026-11-28.md).

@@ -20,8 +20,7 @@ from localllmax.admin import admin_routes
 from localllmax.apis import ANTHROPIC_MESSAGES, CHAT_COMPLETIONS, Api
 from localllmax.config import Config
 from localllmax.governor import InvalidRequest, ThinkingWatcher
-from localllmax.managed import ConversationMismatch, plan_turn, record_turn
-from localllmax.replies import StreamedMessage, whole_message
+from localllmax.managed import ConversationMismatch, ManagedTurn, count_prompt_tokens, plan_turn
 from localllmax.sse import SseDecoder
 from localllmax.store import Store
 from localllmax.usage import UsageWatcher
@@ -96,6 +95,30 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             }
         )
 
+    async def start_managed_turn(
+        api: Api, conversation_id: str, messages: list[dict[str, Any]], body: dict[str, Any], upstream_url: str
+    ) -> ManagedTurn | Response:
+        """The managed turn for this request, or the error response that refuses it."""
+        try:
+            turn = plan_turn(store, conversation_id, messages)
+        except ConversationMismatch as exc:
+            return api.error(409, "conversation_mismatch", str(exc), param="messages")
+        try:
+            prompt_tokens = await count_prompt_tokens(client, upstream_url, {**body, "messages": turn.prompt})
+        except httpx.TransportError as exc:
+            return upstream_unavailable(api, upstream_url, exc)
+        window = config.managed.window_tokens
+        if prompt_tokens > window:
+            # Trimming the history wouldn't help: the proxy builds the prompt from the transcript.
+            return api.error(
+                400,
+                "context_length_exceeded",
+                f"This managed conversation's prompt is {prompt_tokens} tokens, over its {window}-token window. "
+                f"Until compaction is supported, continue in a new conversation (a new {CONVERSATION_HEADER}).",
+                param="messages",
+            )
+        return turn
+
     async def generate(api: Api, request: Request) -> Response:
         """Relay one generation request to the engine endpoint of the same API."""
         try:
@@ -139,26 +162,28 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         except InvalidRequest as exc:
             return api.error(400, "invalid_value", str(exc), param=exc.param)
 
+        upstream_url = profile.upstream.url
         hold = _SlotHold(generation_slot)
         await hold.acquire()
         upstream_body = prepared.body
         turn = None
         if conversation_id is not None:
             # Planned while holding the slot, so two requests can't both extend the same transcript.
-            try:
-                turn = plan_turn(store, conversation_id, body["messages"])
-            except ConversationMismatch as exc:
+            started = await start_managed_turn(api, conversation_id, body["messages"], prepared.body, upstream_url)
+            if isinstance(started, Response):
                 hold.release()
-                return api.error(409, "conversation_mismatch", str(exc), param="messages")
+                return started
+            turn = started
             upstream_body = {**prepared.body, "messages": turn.prompt}
 
-        upstream_url = profile.upstream.url
         upstream_request = client.build_request("POST", f"{upstream_url}{api.path}", json=upstream_body)
         usage = UsageWatcher(profile.name)
 
         if not body.get("stream"):
             try:
                 reply = await client.send(upstream_request)
+                if reply.status_code == 200 and turn is not None:
+                    turn.record_whole(reply.json())
             except httpx.TransportError as exc:
                 return upstream_unavailable(api, upstream_url, exc)
             finally:
@@ -168,8 +193,6 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             payload = reply.json()
             usage.observe(payload)
             usage.log()
-            if turn is not None and (message := whole_message(payload)) is not None:
-                record_turn(store, turn, message)
             if prepared.thinking_on:
                 ThinkingWatcher(config.thinking, profile.name, prepared).observe_completion(payload)
             return Response(reply.content, media_type="application/json")
@@ -190,7 +213,6 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
 
         decoder = SseDecoder()
         watcher = ThinkingWatcher(config.thinking, profile.name, prepared)
-        streamed = StreamedMessage()
 
         async def end_thinking() -> None:
             # One control endpoint serves both APIs: it finds the generation by completion id.
@@ -215,14 +237,14 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 async for data in reply.aiter_bytes():
                     for event in decoder.feed(data):
                         usage.observe(event)
-                        streamed.observe(event)
+                        if turn is not None:
+                            turn.observe(event)
                         if prepared.thinking_on and watcher.observe(event):
                             await end_thinking()
                     yield data
                 usage.log()
-                # Only a reply that streamed to the end is recorded; the harness resends the turn otherwise.
                 if turn is not None:
-                    record_turn(store, turn, streamed.message())
+                    turn.record_streamed()
             finally:
                 await reply.aclose()
                 hold.release()

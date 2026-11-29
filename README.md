@@ -63,6 +63,10 @@ curl http://127.0.0.1:4000/admin/conversations/<id>/transcript      # a conversa
 The global memory reaches every managed conversation after its system prompt. Editing it
 costs each conversation one full reprocess on its next turn.
 
+A managed prompt may not grow past `[managed] window_tokens` (24K by default). Until
+compaction lands, a conversation that reaches it is refused with a context-length error;
+continue in a new conversation.
+
 ## Test
 
 ```powershell

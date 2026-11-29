@@ -52,8 +52,23 @@ class FakeLlamaServer:
                 Route("/v1/chat/completions", self._generate, methods=["POST"]),
                 Route("/v1/messages", self._generate, methods=["POST"]),
                 Route("/v1/chat/completions/control", self._control, methods=["POST"]),
+                Route("/apply-template", self._apply_template, methods=["POST"]),
+                Route("/tokenize", self._tokenize, methods=["POST"]),
             ]
         )
+
+    async def _apply_template(self, request: Request) -> Response:
+        """A stand-in chat template: each message as its role, text and reasoning on one line."""
+        lines = []
+        for message in (await request.json())["messages"]:
+            content = message.get("content")
+            text = content if isinstance(content, str) else json.dumps(content) if content else ""
+            lines.append(f"<{message['role']}> {text} {message.get('reasoning_content', '')}")
+        return JSONResponse({"prompt": "\n".join(lines)})
+
+    async def _tokenize(self, request: Request) -> Response:
+        """One token per whitespace-separated word, so tests can size prompts by word count."""
+        return JSONResponse({"tokens": list(range(len((await request.json())["content"].split())))})
 
     async def _control(self, request: Request) -> Response:
         self.control_calls.append(await request.json())

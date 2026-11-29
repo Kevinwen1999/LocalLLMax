@@ -59,8 +59,21 @@ class ThinkingSettings:
     budget_message: str
     loop_detector: LoopDetectorSettings
 
-# Profile kinds implemented so far; "managed" arrives with its own ticket.
+# Passthrough: the harness's history reaches the model as sent. Managed: the proxy keeps the
+# conversation and builds each prompt from its transcript.
 ProfileKind = Literal["passthrough", "managed"]
+
+# Relative to the config file, like every other path in it.
+DEFAULT_STORE_PATH = Path("data/localllmax.db")
+
+# How many tokens a managed conversation's prompt may reach (spec #1: about 24K, well inside
+# the server's 64K context). Compaction will keep prompts under it.
+DEFAULT_MANAGED_WINDOW_TOKENS = 24576
+
+
+@dataclass(frozen=True)
+class ManagedSettings:
+    window_tokens: int = DEFAULT_MANAGED_WINDOW_TOKENS
 
 
 @dataclass(frozen=True)
@@ -134,7 +147,8 @@ class Config:
     # Where the proxy and each llama-server write their logs.
     log_dir: Path = Path("logs")
     # The SQLite file holding managed conversations' transcripts and the global memory.
-    store_path: Path = Path("data/localllmax.db")
+    store_path: Path = DEFAULT_STORE_PATH
+    managed: ManagedSettings = ManagedSettings()
 
     def log_file(self, name: str) -> Path:
         """The log of the proxy ("proxy") or of one llama-server (its upstream name)."""
@@ -174,7 +188,8 @@ def _parse(raw: dict[str, Any], base_dir: Path) -> Config:
         if engine
         else None,
         log_dir=_resolve((engine or {}).get("log_dir", "logs"), base_dir),
-        store_path=_resolve(raw.get("store", {}).get("path", "data/localllmax.db"), base_dir),
+        store_path=_resolve(raw.get("store", {}).get("path", DEFAULT_STORE_PATH), base_dir),
+        managed=ManagedSettings(**raw.get("managed", {})),
     )
 
 
@@ -187,7 +202,7 @@ def _parse_launch(raw: dict[str, Any] | None, base_dir: Path) -> LaunchSettings 
     return LaunchSettings(**fields)
 
 
-def _resolve(path: str, base_dir: Path) -> Path:
+def _resolve(path: str | Path, base_dir: Path) -> Path:
     """Relative paths in the config are relative to the config file, not the working directory."""
     p = Path(path).expanduser()
     return p if p.is_absolute() else base_dir / p
