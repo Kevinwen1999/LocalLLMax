@@ -183,8 +183,10 @@ class Store:
             params,
         )
         return [
-            ConversationInfo(id_, created_at, parent_id, branch_point, count, summary, through, _facts(facts))
-            for id_, created_at, parent_id, branch_point, count, summary, through, facts in rows
+            ConversationInfo(
+                id_, created_at, parent_id, branch_point, count, summary, through, _decode_core_memory(core_memory)
+            )
+            for id_, created_at, parent_id, branch_point, count, summary, through, core_memory in rows
         ]
 
     def prefix_matches(self, prefix_hashes: list[str]) -> list[PrefixMatch]:
@@ -260,8 +262,8 @@ class Store:
             (conversation_id,),
         )
         return [
-            Snapshot(id_, created_at, through, summary, _facts(facts))
-            for id_, created_at, through, summary, facts in rows
+            Snapshot(id_, created_at, through, summary, _decode_core_memory(core_memory))
+            for id_, created_at, through, summary, core_memory in rows
         ]
 
     def global_memory(self) -> str:
@@ -276,5 +278,5 @@ class Store:
             )
 
 
-def _facts(stored: str) -> tuple[str, ...]:
+def _decode_core_memory(stored: str) -> tuple[str, ...]:
     return tuple(json.loads(stored))

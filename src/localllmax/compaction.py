@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal, NamedTuple
 
 import httpx
 
@@ -64,8 +64,9 @@ such fact in the messages, decide one change:
 - update: it changes a numbered fact, because the user changed their mind or things moved on. \
 {"action": "update", "id": <its number>, "fact": "<the fact as it now stands>"}. Never add a fact \
 that contradicts one already in core memory: update that one instead.
-- delete: the user retracted a numbered fact, or it no longer holds. \
-{"action": "delete", "id": <its number>, "fact": ""}
+- delete: the user retracted or dropped a numbered fact, or it no longer holds. \
+{"action": "delete", "id": <its number>, "fact": ""}. Delete a dropped requirement or preference; \
+don't update it to say it no longer applies.
 Give each numbered fact at most one change: to change a fact, update it; don't delete it as well. \
 Leave out facts core memory already has and passing details. Return no changes if nothing durable \
 changed. Keep core memory to at most about 20 facts."""
@@ -73,7 +74,7 @@ changed. Keep core memory to at most about 20 facts."""
 # Tool results can be huge; the summary needs their gist, not every byte.
 MAX_CHARS_PER_MESSAGE = 4000
 FOLD_MAX_TOKENS = 2000
-# A summary that takes longer than this has failed; the next turn tries again.
+# A fold that takes longer than this has failed; the next turn tries again.
 WORKER_TIMEOUT_SECONDS = 300.0
 
 
@@ -125,7 +126,7 @@ class Compactor:
             return
         if self._store.compact(conversation_id, replace(folded, through=through), replacing=current):
             log.info(
-                "compacted conversation %s: %d messages folded into the summary; prompt was %d tokens",
+                "compacted conversation %s: %d messages folded into the summary and core memory; prompt was %d tokens",
                 conversation_id,
                 len(removed),
                 before,
@@ -142,14 +143,14 @@ class Compactor:
         return view
 
     async def _fold_pass(self, view: CompactedView, messages_text: str) -> CompactedView | None:
-        facts = "\n".join(f"{number}. {fact}" for number, fact in enumerate(view.core_memory, start=1))
+        numbered = "\n".join(f"{number}. {fact}" for number, fact in enumerate(view.core_memory, start=1))
         request = {
             "messages": [
                 {"role": "system", "content": FOLD_INSTRUCTIONS},
                 {
                     "role": "user",
                     "content": f"Summary so far:\n{view.summary.strip() or '(none yet)'}\n\n"
-                    f"Core memory so far:\n{facts or '(none yet)'}\n\n"
+                    f"Core memory so far:\n{numbered or '(none yet)'}\n\n"
                     f"Messages to fold in:\n{messages_text}",
                 },
             ],
@@ -168,39 +169,57 @@ class Compactor:
         except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
             log.warning("the worker could not fold the messages; compaction skipped until the next turn: %r", exc)
             return None
-        if not isinstance(summary, str) or not summary.strip() or not isinstance(changes, list):
+        if not isinstance(summary, str) or not summary.strip():
             log.warning("the worker returned an empty summary; compaction skipped until the next turn")
             return None
-        return replace(view, summary=summary.strip(), core_memory=apply_changes(view.core_memory, changes))
+        if not isinstance(changes, list):
+            log.warning("the worker's core memory changes were not a list; compaction skipped until the next turn")
+            return None
+        core_memory = _apply_changes(view.core_memory, [c for c in map(_parse_change, changes) if c is not None])
+        return replace(view, summary=summary.strip(), core_memory=core_memory)
 
 
-def apply_changes(facts: tuple[str, ...], changes: list[Any]) -> tuple[str, ...]:
-    """Core memory after the worker's changes. Updates and deletes name facts by their number
-    in `facts`; new facts go at the end. A small worker model is sloppy with these, so the
-    changes are read for what they mean rather than applied in order: a fact both deleted and
-    updated is replaced, an update naming no such fact adds it (rather than losing it), and a
-    delete naming no such fact is ignored."""
-    numbers = range(1, len(facts) + 1)
+class Change(NamedTuple):
+    """One change the worker makes to core memory. `number` names an existing fact (counting
+    from 1) for an update or delete."""
+
+    action: Literal["add", "update", "delete"]
+    number: int
+    fact: str
+
+
+def _parse_change(raw: Any) -> Change | None:
+    fields = raw if isinstance(raw, dict) else {}
+    action, number, fact = fields.get("action"), fields.get("id"), str(fields.get("fact") or "").strip()
+    if action in ("add", "update") and fact or action == "delete":
+        return Change(action, number if isinstance(number, int) else 0, fact)
+    log.warning("ignoring a core memory change the worker got wrong: %r", raw)
+    return None
+
+
+def _apply_changes(core_memory: tuple[str, ...], changes: list[Change]) -> tuple[str, ...]:
+    """Core memory after the worker's changes; new facts go at the end. A small worker model is
+    sloppy with these, so they are read for what they mean rather than applied in order: a fact
+    both deleted and updated is replaced, and an update or delete naming no fact is ignored
+    (adding it instead could contradict the fact it meant; the summary still has it)."""
+    numbers = range(1, len(core_memory) + 1)
     updated: dict[int, str] = {}
     deleted: set[int] = set()
     added: list[str] = []
     for change in changes:
-        fields = change if isinstance(change, dict) else {}
-        action, fact = fields.get("action"), str(fields.get("fact") or "").strip()
-        named = fields.get("id")
-        number = named if isinstance(named, int) else 0
-        if action == "add" and fact:
-            added.append(fact)
-        elif action == "update" and fact:
-            if number in numbers:
-                updated[number] = fact
-            else:
-                added.append(fact)
-        elif action == "delete" and number in numbers:
-            deleted.add(number)
+        if change.action == "add":
+            added.append(change.fact)
+        elif change.number not in numbers:
+            log.warning("ignoring a core memory change naming no fact: %r", change)
+        elif change.action == "update":
+            updated[change.number] = change.fact
         else:
-            log.warning("ignoring a core memory change the worker got wrong: %r", change)
-    kept = [updated.get(n, fact) for n, fact in enumerate(facts, start=1) if n in updated or n not in deleted]
+            deleted.add(change.number)
+    kept = [
+        updated.get(number, fact)
+        for number, fact in enumerate(core_memory, start=1)
+        if number in updated or number not in deleted
+    ]
     # A fact the core memory already has isn't added twice.
     return tuple(dict.fromkeys([*kept, *added]))
 

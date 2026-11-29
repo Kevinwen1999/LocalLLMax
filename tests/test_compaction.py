@@ -11,6 +11,7 @@ import pytest
 from tests.compacting import (
     SUMMARY,
     answer,
+    compact_twice,
     converse,
     fold_reply,
     question,
@@ -75,7 +76,7 @@ async def test_the_transcript_keeps_every_compacted_message_word_for_word(
     ]
 
 
-async def test_the_summarizer_gets_the_removed_turns_without_their_thinking_as_structured_output(
+async def test_the_worker_folds_the_removed_turns_without_their_thinking_as_structured_output(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
     worker.reply_json(fold_reply(SUMMARY))
@@ -96,10 +97,7 @@ async def test_each_compaction_saves_a_snapshot_and_the_next_one_builds_on_the_s
 ) -> None:
     worker.reply_json(fold_reply(SUMMARY))
     worker.reply_json(fold_reply(SUMMARY + " It uses SQLite with two tables."))
-    conversation = await converse(proxy, engine, range(1, 5))
-    await wait_for_background(proxy)
-    await converse(proxy, engine, range(5, 7))
-    await wait_for_background(proxy)
+    conversation = await compact_twice(proxy, engine)
 
     assert [(s["compacted_through"], s["summary"]) for s in await snapshots(proxy, conversation)] == [
         (5, SUMMARY),

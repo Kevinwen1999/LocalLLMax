@@ -1,5 +1,6 @@
 """The operator's admin API, on the proxy's own localhost listener: edit the global memory, and
-inspect managed conversations (their branches, summaries, snapshots and transcripts)."""
+inspect managed conversations (their branches, summaries, core memory, snapshots and
+transcripts)."""
 
 from __future__ import annotations
 

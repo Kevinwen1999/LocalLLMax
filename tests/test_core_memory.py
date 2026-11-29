@@ -10,6 +10,7 @@ import pytest
 from tests.compacting import (
     SUMMARY,
     add,
+    compact_twice,
     converse,
     delete,
     fold_reply,
@@ -35,15 +36,6 @@ def proxy(compacting: httpx.AsyncClient) -> httpx.AsyncClient:
 async def core_memory(proxy: httpx.AsyncClient, conversation_id: str) -> list[str]:
     facts: list[str] = (await conversation_details(proxy, conversation_id))["core_memory"]
     return facts
-
-
-async def compact_twice(proxy: httpx.AsyncClient, engine: FakeLlamaServer) -> str:
-    """Six turns of one conversation, compacted after the fourth and again after the sixth."""
-    conversation = await converse(proxy, engine, range(1, 5))
-    await wait_for_background(proxy)
-    await converse(proxy, engine, range(5, 7))
-    await wait_for_background(proxy)
-    return conversation
 
 
 async def test_a_fact_from_a_compacted_turn_is_in_core_memory_and_the_next_prompt(
@@ -141,11 +133,12 @@ async def test_a_fact_both_deleted_and_updated_in_one_compaction_is_replaced(
     assert await core_memory(proxy, conversation) == [POSTGRES, NAME]
 
 
-async def test_an_update_naming_no_fact_adds_it_and_a_delete_naming_none_is_ignored(
+async def test_a_change_naming_no_fact_is_ignored(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
+    # Adding the fact instead could contradict the one the worker meant; the summary still has it.
     worker.reply_json(fold_reply(SUMMARY, add(SQLITE)))
-    worker.reply_json(fold_reply(SUMMARY, update(7, NAME), delete(9)))
+    worker.reply_json(fold_reply(SUMMARY, update(7, POSTGRES), delete(9), add(NAME)))
 
     conversation = await compact_twice(proxy, engine)
 

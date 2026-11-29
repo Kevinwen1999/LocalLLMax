@@ -58,6 +58,15 @@ async def converse(proxy: httpx.AsyncClient, engine: FakeLlamaServer, turns: ran
     return conversation
 
 
+async def compact_twice(proxy: httpx.AsyncClient, engine: FakeLlamaServer) -> str:
+    """Six turns of one conversation, compacted after the fourth and again after the sixth; its id."""
+    conversation = await converse(proxy, engine, range(1, 5))
+    await wait_for_background(proxy)
+    await converse(proxy, engine, range(5, 7))
+    await wait_for_background(proxy)
+    return conversation
+
+
 async def wait_for_background(proxy: httpx.AsyncClient) -> None:
     assert (await proxy.post("/admin/background/wait")).status_code == 200
 

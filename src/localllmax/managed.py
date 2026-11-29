@@ -167,6 +167,7 @@ def _chain(previous: str, message: dict[str, Any]) -> str:
 
 
 GLOBAL_MEMORY_HEADER = "## About the user"
+# The model reads core memory as plain facts; "core memory" is our name for it, not the model's.
 CORE_MEMORY_HEADER = "## Facts from this conversation"
 SUMMARY_HEADER = "## Earlier in this conversation"
 
@@ -189,12 +190,12 @@ def model_view(
         opened = [i for i in range(head, start) if stored[i].get("role") == "user"]
         pinned = [stored[opened[-1]]] if opened else []
     in_view = [*stored[:head], *pinned, *stored[start:]]
-    facts = "\n".join(f"- {fact}" for fact in view.core_memory)
+    core_memory = "\n".join(f"- {fact}" for fact in view.core_memory)
     blocks = [
         f"{header}\n\n{text.strip()}"
         for header, text in (
             (GLOBAL_MEMORY_HEADER, global_memory),
-            (CORE_MEMORY_HEADER, facts),
+            (CORE_MEMORY_HEADER, core_memory),
             (SUMMARY_HEADER, view.summary),
         )
         if text.strip()
