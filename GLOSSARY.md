@@ -27,7 +27,7 @@ An ordered history of messages that the proxy recognises as continuing across re
 _Avoid_: chat, session, thread
 
 **Branch**:
-A new conversation that shares an earlier conversation's history up to some message and then differs, as when a harness edits or regenerates an earlier message.
+A new conversation that shares an earlier conversation's history up to some message and then differs, as when a harness edits or regenerates an earlier message. Sharing only the system prompt doesn't make a branch: unrelated conversations often start with the same one, so editing the very first user message starts a new conversation.
 _Avoid_: fork, copy
 
 **Core memory**:

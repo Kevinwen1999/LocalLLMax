@@ -45,3 +45,21 @@ async def transcript(proxy: httpx.AsyncClient, conversation_id: str) -> list[dic
     assert response.status_code == 200
     messages: list[dict[str, Any]] = response.json()["messages"]
     return messages
+
+
+async def contents(proxy: httpx.AsyncClient, conversation_id: str) -> list[Any]:
+    """The content of each message in the conversation's transcript."""
+    return [message["content"] for message in await transcript(proxy, conversation_id)]
+
+
+async def conversation_details(proxy: httpx.AsyncClient, conversation_id: str) -> dict[str, Any]:
+    response = await proxy.get(f"/admin/conversations/{conversation_id}")
+    assert response.status_code == 200
+    details: dict[str, Any] = response.json()
+    return details
+
+
+def conversation_of(response: httpx.Response) -> str:
+    """The conversation a managed response says it belongs to."""
+    assert response.status_code == 200, response.text
+    return response.headers["X-Conversation-Id"]

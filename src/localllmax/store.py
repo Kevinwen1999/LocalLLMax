@@ -6,7 +6,7 @@ import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -41,8 +41,24 @@ _ADDED_COLUMNS = {
 }
 
 
+class TranscriptRow(NamedTuple):
+    message: dict[str, Any]
+    # Fingerprints the transcript up to and including this message.
+    prefix_hash: str
+
+
+@dataclass(frozen=True)
+class BranchPoint:
+    """Where a branch leaves its parent: it shares the parent's first `shared` messages."""
+
+    parent_id: str
+    shared: int
+
+
 @dataclass(frozen=True)
 class ConversationInfo:
+    """What the admin API shows about a conversation; a branch names its parent and branch point."""
+
     id: str
     created_at: str
     parent_id: str | None
@@ -57,6 +73,14 @@ class PrefixMatch:
     conversation_id: str
     shared: int
     length: int
+
+    def continued_by(self, message_count: int) -> bool:
+        """A history of this many messages extends the whole conversation."""
+        return self.shared == self.length < message_count
+
+    def branches_after(self, message_count: int) -> bool:
+        """The shared part goes past the history's first `message_count` messages."""
+        return self.shared > message_count
 
 
 class Store:
@@ -126,24 +150,23 @@ class Store:
     def append(
         self,
         conversation_id: str,
-        rows: list[tuple[dict[str, Any], str]],
+        rows: list[TranscriptRow],
         *,
-        branch_of: tuple[str, int] | None = None,
+        branch_of: BranchPoint | None = None,
     ) -> None:
-        """Add (message, prefix hash) rows to the end of a conversation's transcript, creating
-        the conversation if needed. A new branch first copies its parent's shared messages."""
+        """Add rows to the end of a conversation's transcript, creating the conversation if
+        needed. A new branch's transcript starts with its parent's shared messages."""
         with self._db:
             created = self._db.execute(
                 "INSERT OR IGNORE INTO conversations (id, parent_id, branch_point) VALUES (?, ?, ?)",
-                (conversation_id, *(branch_of or (None, None))),
+                (conversation_id, branch_of and branch_of.parent_id, branch_of and branch_of.shared),
             ).rowcount
             if created and branch_of is not None:
-                parent_id, branch_point = branch_of
                 self._db.execute(
                     "INSERT INTO transcript (conversation_id, seq, message, prefix_hash)"
                     " SELECT ?, seq, message, prefix_hash FROM transcript"
                     " WHERE conversation_id = ? AND seq < ? ORDER BY seq",
-                    (conversation_id, parent_id, branch_point),
+                    (conversation_id, branch_of.parent_id, branch_of.shared),
                 )
             (start,) = self._db.execute(
                 "SELECT COUNT(*) FROM transcript WHERE conversation_id = ?", (conversation_id,)

@@ -21,11 +21,16 @@ from typing import Any
 import httpx
 
 from localllmax.replies import first_choice
-from localllmax.store import PrefixMatch, Store
+from localllmax.store import BranchPoint, PrefixMatch, Store, TranscriptRow
 
 
 class ConversationMismatch(ValueError):
-    """The harness's history doesn't continue the conversation its header names."""
+    """The harness's history doesn't continue the conversation its header names, or adds
+    nothing to the conversation it matches."""
+
+
+# Instructions before the first turn. Sharing only these doesn't make a branch.
+SYSTEM_ROLES = frozenset({"system", "developer"})
 
 
 class ManagedTurn:
@@ -37,10 +42,10 @@ class ManagedTurn:
         store: Store,
         conversation_id: str,
         prompt: list[dict[str, Any]],
-        new: list[tuple[dict[str, Any], str]],
+        new: list[TranscriptRow],
         history_hash: str,
         *,
-        branch_of: tuple[str, int] | None = None,
+        branch_of: BranchPoint | None = None,
     ) -> None:
         self._store = store
         self.conversation_id = conversation_id
@@ -69,7 +74,7 @@ class ManagedTurn:
 
     def _record(self, reply: dict[str, Any]) -> None:
         # A new conversation or branch is only created now, so a failed turn leaves nothing behind.
-        rows = [*self._new, (reply, _chain(self._history_hash, reply))]
+        rows = [*self._new, TranscriptRow(reply, _chain(self._history_hash, reply))]
         self._store.append(self.conversation_id, rows, branch_of=self._branch_of)
 
 
@@ -87,18 +92,24 @@ def plan_turn(store: Store, messages: list[dict[str, Any]], conversation_id: str
         return _turn(store, conversation_id, stored, messages, hashes)
 
     matches = store.prefix_matches(hashes)
-    continued = _longest([m for m in matches if m.shared == m.length < len(messages)])
+    if repeated := next((m for m in matches if m.shared == m.length == len(messages)), None):
+        raise ConversationMismatch(
+            f"The messages are conversation {repeated.conversation_id!r} exactly, ending on its last reply: "
+            "add a new message to continue it."
+        )
+    continued = _longest([m for m in matches if m.continued_by(len(messages))])
     if continued is not None:
         stored = store.transcript(continued.conversation_id) or []
         return _turn(store, continued.conversation_id, stored, messages, hashes)
-    # Sharing only a system prompt doesn't make a branch: unrelated chats often share one.
-    first_user = next((i for i, m in enumerate(messages) if m.get("role") != "system"), len(messages))
-    diverged = _longest([m for m in matches if m.shared > first_user])
+    # Sharing only a system prompt doesn't make a branch: unrelated conversations often share one.
+    system_prompt_length = next((i for i, m in enumerate(messages) if m.get("role") not in SYSTEM_ROLES), len(messages))
+    diverged = _longest([m for m in matches if m.branches_after(system_prompt_length)])
     new_id = f"c-{uuid.uuid4().hex[:16]}"
     if diverged is None:
         return _turn(store, new_id, [], messages, hashes)
     shared = (store.transcript(diverged.conversation_id) or [])[: diverged.shared]
-    return _turn(store, new_id, shared, messages, hashes, branch_of=(diverged.conversation_id, diverged.shared))
+    branch_of = BranchPoint(diverged.conversation_id, diverged.shared)
+    return _turn(store, new_id, shared, messages, hashes, branch_of=branch_of)
 
 
 def _turn(
@@ -108,9 +119,9 @@ def _turn(
     messages: list[dict[str, Any]],
     hashes: list[str],
     *,
-    branch_of: tuple[str, int] | None = None,
+    branch_of: BranchPoint | None = None,
 ) -> ManagedTurn:
-    new = list(zip(messages[len(stored):], hashes[len(stored):]))
+    new = [TranscriptRow(m, h) for m, h in zip(messages[len(stored):], hashes[len(stored):])]
     # The stored copies, not the harness's: they keep each reply's thinking word for word.
     prompt = _with_global_memory([*stored, *(m for m, _ in new)], store.global_memory())
     return ManagedTurn(store, conversation_id, prompt, new, hashes[-1] if hashes else "", branch_of=branch_of)
