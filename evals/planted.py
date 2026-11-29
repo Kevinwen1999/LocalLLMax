@@ -153,7 +153,7 @@ CODING = PlantedConversation(
         Turn(
             "And drop the metrics endpoint entirely; we'll do metrics much later. Remove it from the plan.",
             (Fact("retracted", "Does the service expose a metrics endpoint, and on which port?",
-                  "No: the metrics endpoint was dropped from the plan"),),
+                  "No: the metrics endpoint was dropped from the plan, and metrics will come much later"),),
         ),
         *_filler(4, 4),
         Turn(
