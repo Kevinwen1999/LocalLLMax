@@ -40,6 +40,14 @@ class FakeLlamaServer:
     # 503 is what llama-server answers on /health while it loads the model.
     health_status: int = 200
     max_in_flight: int = 0
+    # Each input /v1/embeddings received, in order, and that endpoint's status (503: loading).
+    embedded_inputs: list[str] = field(default_factory=list)
+    embeddings_status: int = 200
+    # A request with an input containing this text fails with a 500, as llama-server fails a
+    # request whose input is too large for it.
+    refused_text: str | None = None
+    # nomic-embed-text v1.5 gives 768 dimensions.
+    embedding_dimensions: int = 768
     _in_flight: int = 0
     _replies: list[_Reply] = field(default_factory=list)
 
@@ -55,6 +63,7 @@ class FakeLlamaServer:
                 Route("/v1/chat/completions", self._generate, methods=["POST"]),
                 Route("/v1/messages", self._generate, methods=["POST"]),
                 Route("/v1/chat/completions/control", self._control, methods=["POST"]),
+                Route("/v1/embeddings", self._embeddings, methods=["POST"]),
                 Route("/apply-template", self._apply_template, methods=["POST"]),
                 Route("/tokenize", self._tokenize, methods=["POST"]),
                 Route("/health", self._health, methods=["GET"]),
@@ -88,6 +97,24 @@ class FakeLlamaServer:
     async def _tokenize(self, request: Request) -> Response:
         """One token per whitespace-separated word, so tests can size prompts by word count."""
         return JSONResponse({"tokens": list(range(len((await request.json())["content"].split())))})
+
+    async def _embeddings(self, request: Request) -> Response:
+        """One unit vector per input, in the OpenAI format llama-server answers with."""
+        if self.embeddings_status != 200:
+            return JSONResponse({"error": {"code": self.embeddings_status, "message": "Loading model"}},
+                                status_code=self.embeddings_status)
+        inputs = (await request.json())["input"]
+        inputs = [inputs] if isinstance(inputs, str) else inputs
+        if self.refused_text is not None and any(self.refused_text in text for text in inputs):
+            message = "input is too large to process. increase the physical batch size"
+            return JSONResponse({"error": {"code": 500, "message": message, "type": "server_error"}}, status_code=500)
+        self.embedded_inputs.extend(inputs)
+        data = []
+        for index, text in enumerate(inputs):
+            vector = [0.0] * self.embedding_dimensions
+            vector[sum(text.encode()) % self.embedding_dimensions] = 1.0
+            data.append({"object": "embedding", "index": index, "embedding": vector})
+        return JSONResponse({"object": "list", "data": data, "model": "nomic-embed-text-v1.5"})
 
     async def _control(self, request: Request) -> Response:
         self.control_calls.append(await request.json())

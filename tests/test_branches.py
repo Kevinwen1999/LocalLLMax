@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import httpx
 
 from tests.conversations import (
@@ -13,19 +11,12 @@ from tests.conversations import (
     contents,
     conversation_details,
     conversation_of,
+    reply,
     send,
     transcript,
+    user,
 )
 from tests.fakes import FakeLlamaServer
-
-
-def reply(content: str) -> dict[str, Any]:
-    """A reply as harnesses echo it back: without its reasoning."""
-    return {"role": "assistant", "content": content}
-
-
-def user(content: str) -> dict[str, Any]:
-    return {"role": "user", "content": content}
 
 
 async def test_a_follow_up_without_a_header_continues_the_conversation_it_extends(

@@ -1,13 +1,20 @@
 """The SQLite store: managed conversations' transcripts, branches, summaries, core memory and
-snapshots, and the global memory."""
+snapshots, the global memory, and each transcript message's full-text index row and embedding
+(for v2 retrieval)."""
 
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
+
+from localllmax.text import searchable_text
+
+log = logging.getLogger("localllmax.store")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -26,14 +33,19 @@ CREATE TABLE IF NOT EXISTS conversations (
 -- Every message of a conversation, word for word (reasoning included), as JSON.
 -- prefix_hash fingerprints the messages up to and including this one, so the longest stored
 -- prefix of an incoming history is one indexed lookup.
+-- embedding is the message's embedding as a plain BLOB (float32, little-endian), NULL until
+-- the background embedding job reaches it. It is kept even with sqlite-vec loaded, so the
+-- vector table can always be rebuilt from it.
 CREATE TABLE IF NOT EXISTS transcript (
     conversation_id TEXT NOT NULL REFERENCES conversations(id),
     seq INTEGER NOT NULL,
     message TEXT NOT NULL,
     prefix_hash TEXT,
+    embedding BLOB,
     PRIMARY KEY (conversation_id, seq)
 );
 CREATE INDEX IF NOT EXISTS transcript_prefix_hash ON transcript (prefix_hash);
+CREATE INDEX IF NOT EXISTS transcript_unembedded ON transcript (conversation_id, seq) WHERE embedding IS NULL;
 -- The summary and core memory as they stood right after each compaction.
 CREATE TABLE IF NOT EXISTS snapshots (
     id INTEGER PRIMARY KEY,
@@ -47,6 +59,28 @@ CREATE TABLE IF NOT EXISTS global_memory (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     text TEXT NOT NULL
 );
+-- A stable key for each transcript message: its rowid in the full-text index (and the vector
+-- table). The transcript's own rowids may change on VACUUM. A message gets its key in the same
+-- transaction as its index row, so having a key means being indexed.
+CREATE TABLE IF NOT EXISTS message_keys (
+    id INTEGER PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    UNIQUE (conversation_id, seq),
+    FOREIGN KEY (conversation_id, seq) REFERENCES transcript (conversation_id, seq)
+);
+-- The full-text index over every transcript message, for v2 retrieval.
+CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5(content, thinking);
+"""
+
+# nomic-embed-text v1.5, the embeddings upstream's model, gives vectors of this size.
+EMBEDDING_DIMENSIONS = 768
+
+# The second copy of each embedding, keyed like the full-text index, when sqlite-vec loads.
+_VECTOR_SCHEMA = f"""
+CREATE VIRTUAL TABLE IF NOT EXISTS transcript_vec USING vec0(
+    embedding float[{EMBEDDING_DIMENSIONS}] distance_metric=cosine
+);
 """
 
 # Columns added after the first release, for stores created before them. Older transcript rows
@@ -59,7 +93,7 @@ _ADDED_COLUMNS = {
         "compacted_through": "INTEGER NOT NULL DEFAULT 0",
         "core_memory": "TEXT NOT NULL DEFAULT '[]'",
     },
-    "transcript": {"prefix_hash": "TEXT"},
+    "transcript": {"prefix_hash": "TEXT", "embedding": "BLOB"},
     "snapshots": {"core_memory": "TEXT NOT NULL DEFAULT '[]'"},
 }
 
@@ -103,10 +137,31 @@ class ConversationInfo:
     # The transcript's messages before this index, after the system prompt, are in the summary.
     compacted_through: int = 0
     core_memory: tuple[str, ...] = ()
+    # How many of its transcript messages are in the full-text index, how many have their
+    # embedding, and how many of those are in sqlite-vec's table (None: sqlite-vec didn't load).
+    indexed_count: int = 0
+    embedded_count: int = 0
+    vector_count: int | None = None
 
     @property
     def view(self) -> CompactedView:
         return CompactedView(self.summary, self.compacted_through, self.core_memory)
+
+
+class MessageRef(NamedTuple):
+    """One transcript message: its conversation and its position there."""
+
+    conversation_id: str
+    seq: int
+
+
+class StoredMessage(NamedTuple):
+    ref: MessageRef
+    message: dict[str, Any]
+
+
+class InvalidSearch(ValueError):
+    """A full-text query that isn't valid FTS5 syntax."""
 
 
 @dataclass(frozen=True)
@@ -151,6 +206,14 @@ class Store:
         self._db.execute("PRAGMA foreign_keys = ON")
         self._add_missing_columns()
         self._db.executescript(_SCHEMA)
+        # Without sqlite-vec, embeddings go to the BLOBs only; they fill the table once it loads.
+        self.has_vector_table = _load_sqlite_vec(self._db)
+        if self.has_vector_table:
+            self._db.executescript(_VECTOR_SCHEMA)
+        # A store from before the full-text index gets its existing messages indexed now.
+        with self._db:
+            self._index_unindexed()
+            self._fill_vector_table()
 
     def _add_missing_columns(self) -> None:
         for table, columns in _ADDED_COLUMNS.items():
@@ -185,15 +248,119 @@ class Store:
         rows = self._db.execute(
             "SELECT c.id, c.created_at, c.parent_id, c.branch_point,"
             " (SELECT COUNT(*) FROM transcript t WHERE t.conversation_id = c.id), c.summary, c.compacted_through,"
-            f" c.core_memory FROM conversations c {where} ORDER BY c.rowid",
+            " c.core_memory, (SELECT COUNT(*) FROM message_keys k WHERE k.conversation_id = c.id),"
+            " (SELECT COUNT(*) FROM transcript t WHERE t.conversation_id = c.id AND t.embedding IS NOT NULL)"
+            f" FROM conversations c {where} ORDER BY c.rowid",
             params,
+        ).fetchall()
+        # One pass over sqlite-vec's table: a lookup per message there is far slower.
+        vector_counts: dict[str, int] = (
+            dict(
+                self._db.execute(
+                    "SELECT k.conversation_id, COUNT(*) FROM transcript_vec v JOIN message_keys k ON k.id = v.rowid"
+                    " GROUP BY k.conversation_id"
+                )
+            )
+            if self.has_vector_table
+            else {}
         )
         return [
             ConversationInfo(
-                id_, created_at, parent_id, branch_point, count, summary, through, _decode_core_memory(core_memory)
+                id_, created_at, parent_id, branch_point, count, summary, through, _decode_core_memory(core_memory),
+                indexed_count=indexed,
+                embedded_count=embedded,
+                vector_count=vector_counts.get(id_, 0) if self.has_vector_table else None,
             )
-            for id_, created_at, parent_id, branch_point, count, summary, through, core_memory in rows
+            for id_, created_at, parent_id, branch_point, count, summary, through, core_memory, indexed, embedded
+            in rows
         ]
+
+    def search(self, query: str, *, limit: int) -> list[MessageRef]:
+        """The transcript messages matching an FTS5 query, best match first."""
+        try:
+            rows = self._db.execute(
+                "SELECT k.conversation_id, k.seq FROM transcript_fts f JOIN message_keys k ON k.id = f.rowid"
+                " WHERE transcript_fts MATCH ? ORDER BY f.rank LIMIT ?",
+                (query, limit),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            raise InvalidSearch(str(exc)) from exc
+        return [MessageRef(*row) for row in rows]
+
+    def unembedded(self, *, limit: int, after: MessageRef | None = None) -> list[StoredMessage]:
+        """Up to `limit` transcript messages that have no embedding yet, in conversation and
+        position order, starting after `after` (so a pass can move past one it couldn't embed)."""
+        start = after or MessageRef("", -1)
+        rows = self._db.execute(
+            "SELECT conversation_id, seq, message FROM transcript"
+            " WHERE embedding IS NULL AND (conversation_id, seq) > (?, ?) ORDER BY conversation_id, seq LIMIT ?",
+            (*start, limit),
+        )
+        return [StoredMessage(MessageRef(owner, seq), json.loads(message)) for owner, seq, message in rows]
+
+    def set_embedding(self, ref: MessageRef, embedding: list[float]) -> None:
+        """Store a message's embedding: as its BLOB, and in sqlite-vec's table when it loaded."""
+        if len(embedding) != EMBEDDING_DIMENSIONS:
+            raise ValueError(f"an embedding has {EMBEDDING_DIMENSIONS} dimensions, not {len(embedding)}")
+        blob = struct.pack(f"<{len(embedding)}f", *embedding)
+        with self._db:
+            stored = self._db.execute(
+                "UPDATE transcript SET embedding = ? WHERE conversation_id = ? AND seq = ? AND embedding IS NULL",
+                (blob, *ref),
+            ).rowcount
+            if stored:
+                (key,) = self._db.execute(
+                    "SELECT id FROM message_keys WHERE conversation_id = ? AND seq = ?", ref
+                ).fetchone()
+                self._add_to_vector_table([(key, blob)])
+
+    def _add_to_vector_table(self, rows: list[tuple[int, bytes]]) -> None:
+        """Copy (message key, embedding BLOB) rows into sqlite-vec's table, if it loaded."""
+        if self.has_vector_table:
+            self._db.executemany("INSERT INTO transcript_vec (rowid, embedding) VALUES (?, ?)", rows)
+
+    def _index_unindexed(self, conversation_id: str | None = None) -> None:
+        """Put the transcript messages that aren't in the full-text index yet (of one
+        conversation, or of every one) into it, and into sqlite-vec's table those that already
+        have their embedding (a branch's copies of its parent's messages bring theirs along).
+        Call inside a transaction."""
+        where = "" if conversation_id is None else "AND t.conversation_id = ?"
+        rows = self._db.execute(
+            "SELECT t.conversation_id, t.seq, t.message, t.embedding FROM transcript t WHERE NOT EXISTS"
+            " (SELECT 1 FROM message_keys k WHERE k.conversation_id = t.conversation_id AND k.seq = t.seq)"
+            f" {where} ORDER BY t.rowid",
+            () if conversation_id is None else (conversation_id,),
+        ).fetchall()
+        for owner, seq, message, embedding in rows:
+            (key,) = self._db.execute(
+                "INSERT INTO message_keys (conversation_id, seq) VALUES (?, ?) RETURNING id", (owner, seq)
+            ).fetchone()
+            content, thinking = searchable_text(json.loads(message))
+            self._db.execute(
+                "INSERT INTO transcript_fts (rowid, content, thinking) VALUES (?, ?, ?)", (key, content, thinking)
+            )
+            if embedding is not None:
+                self._add_to_vector_table([(key, embedding)])
+
+    def _fill_vector_table(self) -> None:
+        """Copy into sqlite-vec's table every embedding BLOB it lacks: those stored while
+        sqlite-vec couldn't load. Call inside a transaction."""
+        if not self.has_vector_table:
+            return
+        # One pass over the table, as in _conversation_rows.
+        present = {rowid for (rowid,) in self._db.execute("SELECT rowid FROM transcript_vec")}
+        missing = [
+            (key, embedding)
+            for key, embedding in self._db.execute(
+                "SELECT k.id, t.embedding FROM transcript t"
+                " JOIN message_keys k ON k.conversation_id = t.conversation_id AND k.seq = t.seq"
+                " WHERE t.embedding IS NOT NULL"
+            )
+            if key not in present
+        ]
+        self._add_to_vector_table(missing)
+        if missing:
+            log.info("filled sqlite-vec's table with %d stored embeddings", len(missing))
 
     def prefix_matches(self, prefix_hashes: list[str]) -> list[PrefixMatch]:
         """For each conversation sharing a prefix with the history these hashes fingerprint
@@ -237,8 +404,8 @@ class Store:
             ).rowcount
             if created and branch_of is not None:
                 self._db.execute(
-                    "INSERT INTO transcript (conversation_id, seq, message, prefix_hash)"
-                    " SELECT ?, seq, message, prefix_hash FROM transcript"
+                    "INSERT INTO transcript (conversation_id, seq, message, prefix_hash, embedding)"
+                    " SELECT ?, seq, message, prefix_hash, embedding FROM transcript"
                     " WHERE conversation_id = ? AND seq < ? ORDER BY seq",
                     (conversation_id, branch_of.parent_id, branch_of.shared),
                 )
@@ -258,6 +425,8 @@ class Store:
                     for i, (message, prefix_hash) in enumerate(rows)
                 ],
             )
+            # The new messages, and a new branch's copies of its parent's, join the index.
+            self._index_unindexed(conversation_id)
 
     def compact(self, conversation_id: str, view: CompactedView, *, replacing: CompactedView) -> bool:
         """Give the conversation this view and save a snapshot of it. Refused (False) if another
@@ -309,3 +478,24 @@ class Store:
 
 def _decode_core_memory(stored: str) -> tuple[str, ...]:
     return tuple(json.loads(stored))
+
+
+def _load_sqlite_vec(db: sqlite3.Connection) -> bool:
+    """Load the sqlite-vec extension into the connection; False (logged) if it can't be."""
+    try:
+        import sqlite_vec
+
+        db.enable_load_extension(True)
+        try:
+            sqlite_vec.load(db)
+        finally:
+            db.enable_load_extension(False)
+    except (ImportError, AttributeError, sqlite3.Error) as exc:
+        # AttributeError: a Python whose sqlite3 was built without extension loading.
+        log.warning(
+            "sqlite-vec could not be loaded (%r): embeddings are stored as BLOBs only, and fill its table"
+            " once it loads",
+            exc,
+        )
+        return False
+    return True

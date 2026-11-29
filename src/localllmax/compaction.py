@@ -20,8 +20,9 @@ from typing import Any, Literal, NamedTuple
 import httpx
 
 from localllmax.config import ManagedSettings
-from localllmax.managed import message_text, model_view, system_prompt_length
+from localllmax.managed import model_view, system_prompt_length
 from localllmax.store import CompactedView, Store
+from localllmax.text import message_text
 from localllmax.tokens import count_prompt_tokens
 
 log = logging.getLogger("localllmax.compaction")

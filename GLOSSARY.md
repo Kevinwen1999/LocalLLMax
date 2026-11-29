@@ -46,6 +46,14 @@ _Avoid_: eviction (one part of compaction), cleanup, truncation
 The word-for-word record of every message in a conversation, kept even after those messages have left the model's view through compaction.
 _Avoid_: log, history (the messages a harness sends), archive
 
+**Full-text index**:
+The keyword index over every transcript message, thinking included, kept in step as messages are recorded. v2 retrieval will search it.
+_Avoid_: search index, FTS (except when naming SQLite's FTS5)
+
+**Embedding**:
+A vector standing for what one transcript message says (its text and tool calls, not its thinking), made by the embeddings upstream in the background after the reply. v2 retrieval will compare queries against it.
+_Avoid_: vector (except for the sqlite-vec table that holds the second copy), encoding
+
 **Snapshot**:
 A saved copy of a conversation's summary and core memory as they stood right after one compaction. A branch starts from the latest snapshot taken at or before its branch point.
 _Avoid_: checkpoint (that word means the inference engine's cache checkpoints), backup

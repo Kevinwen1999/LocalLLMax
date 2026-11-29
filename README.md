@@ -73,7 +73,8 @@ curl http://127.0.0.1:4000/admin/conversations                      # conversati
 curl http://127.0.0.1:4000/admin/conversations/<id>                 # one conversation, with its summary and core memory
 curl http://127.0.0.1:4000/admin/conversations/<id>/snapshots       # its summary and core memory after each compaction
 curl http://127.0.0.1:4000/admin/conversations/<id>/transcript      # its transcript
-curl -X POST http://127.0.0.1:4000/admin/background/wait            # wait until compaction has finished
+curl "http://127.0.0.1:4000/admin/search?q=sqlite"                 # transcript messages matching a full-text query
+curl -X POST http://127.0.0.1:4000/admin/background/wait            # wait until compaction and embedding have finished
 ```
 
 The global memory reaches every managed conversation after its system prompt. Editing it
@@ -94,6 +95,21 @@ A branch of a compacted conversation starts from the parent's latest snapshot at
 branch point, so it never inherits facts or summary from turns it doesn't share, and it
 compacts forward from there on its own. Its snapshots list starts with copies of the parent's
 snapshots up to that one.
+
+Every transcript message is also stored ready for retrieval, which arrives in v2 (nothing
+reads it into a prompt yet). Each message goes into a **full-text index** (SQLite FTS5,
+thinking included) as it is recorded. In the background after the reply, the embeddings
+upstream (`[managed] embedding_upstream`, `embeddings` by default) gives each message an
+**embedding**. It is stored twice: as a plain BLOB beside the message, and in a
+[sqlite-vec](https://github.com/asg017/sqlite-vec) table. If sqlite-vec can't be loaded, the
+proxy logs that at startup and stores the BLOBs only. The table is filled from them on the
+first start where it loads. If the embeddings upstream is down or not configured, turns still
+succeed, and any message without an embedding is tried again after the next turn. An existing
+database gains all of this on startup: its messages are indexed at once and embedded in the
+background. Each conversation in the admin API shows `indexed_count`, `embedded_count` and
+`vector_count` (`null` without sqlite-vec), so you can check that the pipeline is keeping up.
+`/admin/search` takes an [FTS5 query](https://www.sqlite.org/fts5.html#full_text_query_syntax)
+and lists up to 50 matching messages, best first, by conversation and position.
 
 ## Test
 

@@ -10,6 +10,15 @@ SYSTEM = {"role": "system", "content": "You are a coding assistant."}
 ASK = {"role": "user", "content": "Which database should the CLI use?"}
 
 
+def user(content: str) -> dict[str, Any]:
+    return {"role": "user", "content": content}
+
+
+def reply(content: str) -> dict[str, Any]:
+    """A reply as harnesses echo it back: without its thinking."""
+    return {"role": "assistant", "content": content}
+
+
 def completion(content: str, reasoning: str, completion_id: str = "chatcmpl-1") -> dict[str, Any]:
     return {
         "id": completion_id,

@@ -250,15 +250,6 @@ def _parsed(arguments: Any) -> Any:
     return arguments
 
 
-def message_text(content: Any) -> str:
-    """A message's content as plain text: its text parts only (never thinking blocks)."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
-    return ""
-
-
 def _text(content: Any) -> str:
     if content is None:
         return ""
