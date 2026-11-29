@@ -71,6 +71,13 @@ class FakeLlamaServer:
         """A stand-in chat template: the tools on one line, then each message as its role, text and
         reasoning on one line."""
         body = await request.json()
+        last = body["messages"][-1] if body["messages"] else {}
+        if last.get("role") == "assistant" and last.get("tool_calls"):
+            # llama-server takes a final assistant message as a prefill to continue, and refuses
+            # one with tool calls.
+            message = "Cannot continue an assistant message that contains tool calls."
+            return JSONResponse({"error": {"code": 400, "message": message, "type": "invalid_request_error"}},
+                                status_code=400)
         lines = [f"<tools> {json.dumps(body['tools'])}"] if body.get("tools") else []
         for message in body["messages"]:
             content = message.get("content")
