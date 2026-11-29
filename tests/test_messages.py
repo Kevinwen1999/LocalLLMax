@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
-from tests.conftest import load_test_config, make_proxy
+from tests.conftest import MANAGED_CONFIG, make_proxy
 from tests.fakes import FakeLlamaServer, sse
 from tests.samples import BUDGET_MESSAGE, ENGINE_OVERFLOW, LOOPING, VARIED
 
@@ -361,12 +360,7 @@ async def test_unreachable_engine_gets_an_anthropic_api_error(tmp_path: Path) ->
 
 
 async def test_a_managed_profile_is_not_offered_on_messages(tmp_path: Path, engine: FakeLlamaServer) -> None:
-    config = load_test_config(tmp_path)
-    passthrough = config.profiles["qwen3.8-passthrough"]
-    # Managed profiles arrive with their own ticket; built directly here to check the boundary.
-    managed = replace(passthrough, name="qwen3.8-managed", kind="managed")  # type: ignore[arg-type]
-    config = replace(config, profiles={**config.profiles, "qwen3.8-managed": managed})
-    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=config) as proxy:
+    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=MANAGED_CONFIG) as proxy:
         response = await proxy.post(
             "/v1/messages", json={"model": "qwen3.8-managed", "max_tokens": 64, "messages": MESSAGES}
         )

@@ -27,7 +27,7 @@ def test_config_saved_with_a_utf8_byte_order_mark_loads(tmp_path: Path) -> None:
 
 def test_profile_of_an_unknown_kind_is_refused(tmp_path: Path) -> None:
     config_file = tmp_path / "localllmax.toml"
-    config_file.write_text(BASE_CONFIG.replace('kind = "passthrough"', 'kind = "managed"'))
+    config_file.write_text(BASE_CONFIG.replace('kind = "passthrough"', 'kind = "smart"'))
 
     with pytest.raises(ValueError, match="kind"):
         load_config(config_file)

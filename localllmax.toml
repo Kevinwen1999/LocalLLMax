@@ -62,6 +62,10 @@ extra_args = ["--batch-size", "2048", "--ubatch-size", "2048"]
 
 # Thinking levels: reasoning budget in tokens ("off" disables thinking). A harness picks a
 # level with `reasoning_effort` (none/minimal -> off, low, medium, high/xhigh -> high).
+# Managed conversations (transcripts) and the global memory, in one SQLite file.
+[store]
+path = "data/localllmax.db"
+
 [thinking]
 # Keep the leading space and no trailing newline: other edges tokenize differently when the
 # next turn re-renders the history, which breaks cache reuse (docs/research/runtime-eval-2026-11-28.md).
@@ -86,6 +90,20 @@ kind = "passthrough"
 upstream = "main"
 upstream_model = "qwen3.8-27b"
 default_thinking_level = "medium"
+
+# The proxy keeps these conversations itself: their transcripts, plus the global memory that
+# reaches every one of them. A harness names the conversation with an X-Conversation-Id header.
+[profiles."qwen3.8-managed"]
+kind = "managed"
+upstream = "main"
+upstream_model = "qwen3.8-27b"
+default_thinking_level = "medium"
+
+[profiles."qwen3.8-fast"]
+kind = "managed"
+upstream = "main"
+upstream_model = "qwen3.8-27b"
+default_thinking_level = "off"
 
 # Sampler defaults are the Qwen3.8 model-card values for thinking, or its non-thinking values
 # when the thinking level is "off". Override any of them per profile; values a harness sends win.

@@ -43,6 +43,26 @@ Point a harness at `http://127.0.0.1:4000/v1` (any API key) and pick a model fro
 Code style) use `http://127.0.0.1:4000` as their base URL and get `/v1/messages`, for
 passthrough profiles only. Server logs go to `logs/`.
 
+### Managed conversations
+
+With `qwen3.8-managed` (or `qwen3.8-fast`, the same with thinking off), the proxy keeps the
+conversation itself. Send an `X-Conversation-Id` header naming it on every request. The
+harness still sends its whole history; the proxy records each turn word for word (thinking
+included) in `data/localllmax.db` and builds the prompt from that record, so each turn
+reuses the engine's cache even when the harness drops the thinking from its copy.
+
+Admin API, on the same listener:
+
+```powershell
+curl http://127.0.0.1:4000/admin/global-memory                      # read the global memory
+curl -X PUT http://127.0.0.1:4000/admin/global-memory -H "Content-Type: application/json" `
+  -d '{"text": "Prefers Python. Works on Windows."}'                 # replace it
+curl http://127.0.0.1:4000/admin/conversations/<id>/transcript      # a conversation's transcript
+```
+
+The global memory reaches every managed conversation after its system prompt. Editing it
+costs each conversation one full reprocess on its next turn.
+
 ## Test
 
 ```powershell

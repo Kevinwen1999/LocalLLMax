@@ -60,7 +60,7 @@ class ThinkingSettings:
     loop_detector: LoopDetectorSettings
 
 # Profile kinds implemented so far; "managed" arrives with its own ticket.
-ProfileKind = Literal["passthrough"]
+ProfileKind = Literal["passthrough", "managed"]
 
 
 @dataclass(frozen=True)
@@ -133,6 +133,8 @@ class Config:
     engine: EngineSettings | None = None
     # Where the proxy and each llama-server write their logs.
     log_dir: Path = Path("logs")
+    # The SQLite file holding managed conversations' transcripts and the global memory.
+    store_path: Path = Path("data/localllmax.db")
 
     def log_file(self, name: str) -> Path:
         """The log of the proxy ("proxy") or of one llama-server (its upstream name)."""
@@ -172,6 +174,7 @@ def _parse(raw: dict[str, Any], base_dir: Path) -> Config:
         if engine
         else None,
         log_dir=_resolve((engine or {}).get("log_dir", "logs"), base_dir),
+        store_path=_resolve(raw.get("store", {}).get("path", "data/localllmax.db"), base_dir),
     )
 
 

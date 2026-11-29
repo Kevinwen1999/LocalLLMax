@@ -16,13 +16,20 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from localllmax.admin import admin_routes
 from localllmax.apis import ANTHROPIC_MESSAGES, CHAT_COMPLETIONS, Api
 from localllmax.config import Config
 from localllmax.governor import InvalidRequest, ThinkingWatcher
+from localllmax.managed import ConversationMismatch, plan_turn, record_turn
+from localllmax.replies import StreamedMessage, whole_message
 from localllmax.sse import SseDecoder
+from localllmax.store import Store
 from localllmax.usage import UsageWatcher
 
 log = logging.getLogger("localllmax.proxy")
+
+# How a harness names the managed conversation a request belongs to.
+CONVERSATION_HEADER = "X-Conversation-Id"
 
 
 def upstream_unavailable(api: Api, url: str, exc: httpx.TransportError) -> JSONResponse:
@@ -74,6 +81,7 @@ class _SlotHold:
 
 def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | None = None) -> Starlette:
     client = httpx.AsyncClient(transport=upstream_transport, timeout=None)
+    store = Store(config.store_path)
     # One generation at a time: the main server has a single slot shared by every harness.
     generation_slot = asyncio.Lock()
 
@@ -114,16 +122,39 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 param="model",
             )
 
+        conversation_id = None
+        if profile.kind == "managed":
+            conversation_id = request.headers.get(CONVERSATION_HEADER, "").strip()
+            if not conversation_id:
+                return api.error(
+                    400,
+                    "conversation_id_required",
+                    f"{model!r} is a managed profile: send an {CONVERSATION_HEADER} header naming the conversation.",
+                )
+            if not isinstance(body.get("messages"), list) or not all(isinstance(m, dict) for m in body["messages"]):
+                return api.error(400, "invalid_messages", "`messages` must be a list of message objects.", param="messages")
+
         try:
             prepared = api.prepare(profile, config.thinking, body)
         except InvalidRequest as exc:
             return api.error(400, "invalid_value", str(exc), param=exc.param)
 
-        upstream_url = profile.upstream.url
-        upstream_request = client.build_request("POST", f"{upstream_url}{api.path}", json=prepared.body)
-        usage = UsageWatcher(profile.name)
         hold = _SlotHold(generation_slot)
         await hold.acquire()
+        upstream_body = prepared.body
+        turn = None
+        if conversation_id is not None:
+            # Planned while holding the slot, so two requests can't both extend the same transcript.
+            try:
+                turn = plan_turn(store, conversation_id, body["messages"])
+            except ConversationMismatch as exc:
+                hold.release()
+                return api.error(409, "conversation_mismatch", str(exc), param="messages")
+            upstream_body = {**prepared.body, "messages": turn.prompt}
+
+        upstream_url = profile.upstream.url
+        upstream_request = client.build_request("POST", f"{upstream_url}{api.path}", json=upstream_body)
+        usage = UsageWatcher(profile.name)
 
         if not body.get("stream"):
             try:
@@ -137,6 +168,8 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             payload = reply.json()
             usage.observe(payload)
             usage.log()
+            if turn is not None and (message := whole_message(payload)) is not None:
+                record_turn(store, turn, message)
             if prepared.thinking_on:
                 ThinkingWatcher(config.thinking, profile.name, prepared).observe_completion(payload)
             return Response(reply.content, media_type="application/json")
@@ -157,6 +190,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
 
         decoder = SseDecoder()
         watcher = ThinkingWatcher(config.thinking, profile.name, prepared)
+        streamed = StreamedMessage()
 
         async def end_thinking() -> None:
             # One control endpoint serves both APIs: it finds the generation by completion id.
@@ -181,10 +215,14 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 async for data in reply.aiter_bytes():
                     for event in decoder.feed(data):
                         usage.observe(event)
+                        streamed.observe(event)
                         if prepared.thinking_on and watcher.observe(event):
                             await end_thinking()
                     yield data
                 usage.log()
+                # Only a reply that streamed to the end is recorded; the harness resends the turn otherwise.
+                if turn is not None:
+                    record_turn(store, turn, streamed.message())
             finally:
                 await reply.aclose()
                 hold.release()
@@ -204,12 +242,14 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         yield
         await client.aclose()
+        store.close()
 
     return Starlette(
         routes=[
             Route("/v1/models", list_models, methods=["GET"]),
             Route(CHAT_COMPLETIONS.path, chat_completions, methods=["POST"]),
             Route(ANTHROPIC_MESSAGES.path, messages, methods=["POST"]),
+            *admin_routes(store),
         ],
         lifespan=lifespan,
     )

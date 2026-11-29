@@ -24,6 +24,23 @@ upstream = "main"
 upstream_model = "qwen3.8-27b"
 """
 
+# BASE_CONFIG plus the managed profiles: thinking at the default level, and thinking off.
+MANAGED_CONFIG = (
+    BASE_CONFIG
+    + """
+[profiles."qwen3.8-managed"]
+kind = "managed"
+upstream = "main"
+upstream_model = "qwen3.8-27b"
+
+[profiles."qwen3.8-fast"]
+kind = "managed"
+upstream = "main"
+upstream_model = "qwen3.8-27b"
+default_thinking_level = "off"
+"""
+)
+
 
 def make_proxy(
     tmp_path: Path, upstream_transport: httpx.AsyncBaseTransport, *, config: str | Config = BASE_CONFIG
