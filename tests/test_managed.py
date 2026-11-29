@@ -6,12 +6,12 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import pytest
 
 from tests.conftest import MANAGED_CONFIG, make_proxy
 from tests.conversations import ASK, SYSTEM, completion, send, transcript
 from tests.fakes import FakeLlamaServer
 from tests.samples import ENGINE_OVERFLOW
+
 
 async def test_a_managed_turn_reaches_the_engine_and_is_kept_in_the_transcript(
     managed: httpx.AsyncClient, engine: FakeLlamaServer

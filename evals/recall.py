@@ -33,13 +33,14 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 
 from evals.planted import PLANTED, Fact, Filler, PlantedConversation, filler_text
-from evals.runtime import LogTail, Reply, mean_or_none, percent, read_reply, sse_events
+from evals.runtime import LogTail, Reply, mean_or_none, percent, read_reply, sse_events, utf8_console
 from localllmax.config import Config, load_config
 from localllmax.governor import LOOP_ENDED_LOG
 
@@ -58,6 +59,11 @@ LONGMEMEVAL_TYPES = (
 INGEST_CHARS = 24_000
 INGEST_REQUEST = "[End of this part of our chat history. Reply with just OK.]"
 CONVERSATION_HEADER = "X-Conversation-Id"
+# Each filler paste: large enough to push the first facts through several compactions, small
+# enough that the passthrough baseline holds the whole conversation in the 64K context.
+DEFAULT_FILLER_TOKENS = 2500
+# Scripted turns think at most this much; questions think at each profile's own level.
+DEFAULT_TURN_EFFORT = "low"
 
 Suite = Literal["planted", "longmemeval"]
 
@@ -461,13 +467,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="evals.recall")
     parser.add_argument("--config", type=Path, default=Path("localllmax.toml"))
     parser.add_argument("--profiles", help="comma-separated profiles for the planted facts (default: all)")
-    parser.add_argument("--turn-effort", default="low", help="reasoning_effort for scripted turns")
+    parser.add_argument("--turn-effort", default=DEFAULT_TURN_EFFORT, help="reasoning_effort for scripted turns")
     parser.add_argument("--question-effort", help="reasoning_effort for questions (default: each profile's own)")
-    parser.add_argument("--filler-tokens", type=int, default=2500, help="size of each filler paste")
+    parser.add_argument("--filler-tokens", type=int, default=DEFAULT_FILLER_TOKENS, help="size of each filler paste")
     parser.add_argument("--longmemeval", type=int, default=6, help="LongMemEval questions to run (0 to skip)")
     parser.add_argument("--longmemeval-profile", default="qwen3.8-managed")
     parser.add_argument("--skip-planted", action="store_true")
     args = parser.parse_args()
+    utf8_console()
 
     config = load_config(args.config)
     proxy_log = LogTail(config.log_file("proxy"))
@@ -480,14 +487,14 @@ def main() -> None:
         if not args.skip_planted:
             for profile in profiles:
                 for conversation in PLANTED:
-                    evaluation.attempt(profile, conversation.name, lambda: evaluation.planted(
-                        profile, conversation, args.filler_tokens))
+                    evaluation.attempt(profile, conversation.name, partial(
+                        evaluation.planted, profile, conversation, args.filler_tokens))
         if args.longmemeval:
             if not LONGMEMEVAL_PATH.exists():
                 raise SystemExit(f"{LONGMEMEVAL_PATH} is missing; see the README for the download.")
             for item in longmemeval_subset(LONGMEMEVAL_PATH, args.longmemeval):
-                evaluation.attempt(args.longmemeval_profile, item["question_id"], lambda: evaluation.longmemeval(
-                    args.longmemeval_profile, item))
+                evaluation.attempt(args.longmemeval_profile, item["question_id"], partial(
+                    evaluation.longmemeval, args.longmemeval_profile, item))
         print(f"judging {len(evaluation.answers)} answers")
         judge(client, config.upstreams["main"].url, evaluation.answers)
 

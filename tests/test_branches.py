@@ -6,7 +6,16 @@ from typing import Any
 
 import httpx
 
-from tests.conversations import ASK, SYSTEM, completion, contents, conversation_details, conversation_of, send, transcript
+from tests.conversations import (
+    ASK,
+    SYSTEM,
+    completion,
+    contents,
+    conversation_details,
+    conversation_of,
+    send,
+    transcript,
+)
 from tests.fakes import FakeLlamaServer
 
 

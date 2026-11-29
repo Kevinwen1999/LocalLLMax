@@ -43,6 +43,12 @@ Point a harness at `http://127.0.0.1:4000/v1` (any API key) and pick a model fro
 Code style) use `http://127.0.0.1:4000` as their base URL and get `/v1/messages`, for
 passthrough profiles only. Server logs go to `logs/`.
 
+`curl http://127.0.0.1:4000/health` says when everything is ready. It answers 200 once every
+llama-server has loaded its model, and 503 until then, naming each one as `ok`, `loading` or
+`unreachable`. If `up` reports a port already in use, a llama-server from an earlier run (or LM
+Studio's own server) still holds it. Stop it with `Stop-Process -Name llama-server`, or by
+stopping LM Studio's server, and run `up` again.
+
 ### Managed conversations
 
 With `qwen3.8-managed` (or `qwen3.8-fast`, the same with thinking off), the proxy keeps the
@@ -92,9 +98,14 @@ snapshots up to that one.
 ## Test
 
 ```powershell
-.\.venv\Scripts\python -m pytest -q
+.\.venv\Scripts\python -m ruff check src tests evals
 .\.venv\Scripts\python -m mypy
+.\.venv\Scripts\python -m pytest -q
 ```
+
+CI runs the same three checks on every push (`.github/workflows/checks.yml`). To run them
+before each commit as well, enable the repo's hook once per clone:
+`git config core.hooksPath .githooks`. Reviews apply `CODING_STANDARDS.md`.
 
 ## Runtime eval (real hardware)
 

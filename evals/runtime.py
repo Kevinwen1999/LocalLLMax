@@ -22,9 +22,11 @@ It writes a Markdown report to evals/reports/.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import re
 import statistics
+import sys
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -56,6 +58,14 @@ STOP_WITHIN_CHARS = 400
 CHECKPOINT_BUDGET_MIB = 256
 
 INTERVENTIONS = {LOOP_ENDED_LOG: "loop ended", BUDGET_REACHED_LOG: "budget reached"}
+
+
+def utf8_console() -> None:
+    """Print in UTF-8: model output and reports carry characters (⚠, →) that a Windows
+    console's code page (cp1252) can't encode, which would end a run of hours."""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 @dataclass
@@ -434,6 +444,7 @@ def main() -> None:
         "--only-long", action="store_true", help="run only the long generations (speed and garbage check)"
     )
     args = parser.parse_args()
+    utf8_console()
 
     config: Config = load_config(args.config)
     proxy = f"http://{config.proxy.host}:{config.proxy.port}"

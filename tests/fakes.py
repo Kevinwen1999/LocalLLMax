@@ -37,6 +37,8 @@ class FakeLlamaServer:
     paths: list[str] = field(default_factory=list)
     control_calls: list[dict[str, Any]] = field(default_factory=list)
     control_status: int = 200
+    # 503 is what llama-server answers on /health while it loads the model.
+    health_status: int = 200
     max_in_flight: int = 0
     _in_flight: int = 0
     _replies: list[_Reply] = field(default_factory=list)
@@ -55,8 +57,15 @@ class FakeLlamaServer:
                 Route("/v1/chat/completions/control", self._control, methods=["POST"]),
                 Route("/apply-template", self._apply_template, methods=["POST"]),
                 Route("/tokenize", self._tokenize, methods=["POST"]),
+                Route("/health", self._health, methods=["GET"]),
             ]
         )
+
+    async def _health(self, request: Request) -> Response:
+        if self.health_status == 200:
+            return JSONResponse({"status": "ok"})
+        return JSONResponse({"error": {"code": self.health_status, "message": "Loading model"}},
+                            status_code=self.health_status)
 
     async def _apply_template(self, request: Request) -> Response:
         """A stand-in chat template: the tools on one line, then each message as its role, text and
@@ -138,4 +147,8 @@ class RoutingTransport(httpx.AsyncBaseTransport):
         self._transports = {host: httpx.ASGITransport(app=server.app()) for host, server in servers.items()}
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        return await self._transports[request.url.host].handle_async_request(request)
+        transport = self._transports.get(request.url.host)
+        if transport is None:
+            # A host with no fake behaves like a llama-server that isn't running.
+            raise httpx.ConnectError("connection refused", request=request)
+        return await transport.handle_async_request(request)

@@ -18,10 +18,10 @@ from starlette.routing import Route
 
 from localllmax.admin import admin_routes
 from localllmax.apis import ANTHROPIC_MESSAGES, CHAT_COMPLETIONS, Api
-from localllmax.config import Config
-from localllmax.governor import InvalidRequest, ThinkingWatcher
 from localllmax.background import BackgroundJobs
 from localllmax.compaction import Compactor
+from localllmax.config import Config, Upstream
+from localllmax.governor import InvalidRequest, ThinkingWatcher
 from localllmax.managed import ConversationMismatch, ManagedTurn, plan_turn
 from localllmax.sse import SseDecoder
 from localllmax.store import Store
@@ -34,6 +34,8 @@ log = logging.getLogger("localllmax.proxy")
 CONVERSATION_HEADER = "X-Conversation-Id"
 # How long a shutdown waits for compactions in progress before cancelling them.
 SHUTDOWN_GRACE_SECONDS = 30.0
+# How long /health waits on each llama-server (one busy generating still answers at once).
+HEALTH_TIMEOUT_SECONDS = 2.0
 
 
 def upstream_unavailable(api: Api, url: str, exc: httpx.TransportError) -> JSONResponse:
@@ -252,6 +254,23 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
     async def messages(request: Request) -> Response:
         return await generate(ANTHROPIC_MESSAGES, request)
 
+    async def upstream_health(upstream: Upstream) -> str:
+        try:
+            r = await client.get(f"{upstream.url}/health", timeout=HEALTH_TIMEOUT_SECONDS)
+        except httpx.HTTPError:
+            return "unreachable"
+        return "ok" if r.status_code == 200 else "loading" if r.status_code == 503 else f"HTTP {r.status_code}"
+
+    async def health(request: Request) -> JSONResponse:
+        """Ready when every upstream is: what to poll after `up` before sending work."""
+        upstreams = list(config.upstreams.values())
+        states = await asyncio.gather(*(upstream_health(u) for u in upstreams))
+        ready = all(state == "ok" for state in states)
+        return JSONResponse(
+            {"status": "ok" if ready else "unavailable", "upstreams": {u.name: s for u, s in zip(upstreams, states)}},
+            status_code=200 if ready else 503,
+        )
+
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         yield
@@ -261,6 +280,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
 
     return Starlette(
         routes=[
+            Route("/health", health, methods=["GET"]),
             Route("/v1/models", list_models, methods=["GET"]),
             Route(CHAT_COMPLETIONS.path, chat_completions, methods=["POST"]),
             Route(ANTHROPIC_MESSAGES.path, messages, methods=["POST"]),

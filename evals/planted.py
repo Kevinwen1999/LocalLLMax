@@ -77,12 +77,12 @@ def _code(rng: random.Random, chars: int) -> str:
         lines += [
             f"def {verb}_{noun}_{k}(items, limit={k}):",
             f'    """{verb.capitalize()} each {noun} into a {other}, up to the limit."""',
-            f"    out = []",
-            f"    for i, item in enumerate(items):",
-            f"        if i >= limit:",
-            f"            break",
+            "    out = []",
+            "    for i, item in enumerate(items):",
+            "        if i >= limit:",
+            "            break",
             f"        out.append(({noun}_key(item), item * {rng.randint(2, 9)} % {rng.randint(11, 89)}))",
-            f"    return sorted(out)",
+            "    return sorted(out)",
             "",
         ]
     return "```python\n" + "\n".join(lines) + "\n```"
