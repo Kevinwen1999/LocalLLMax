@@ -63,3 +63,15 @@ async def test_other_engine_errors_pass_through_unchanged(
 
     assert response.status_code == 400
     assert response.json() == other
+
+
+async def test_an_overflow_error_without_counts_passes_through_unchanged(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer
+) -> None:
+    bare = {"error": {"code": 400, "message": "too long", "type": "exceed_context_size_error"}}
+    engine.reply_json(bare, status=400)
+
+    response = await proxy.post("/v1/chat/completions", json={"model": "qwen3.8-passthrough", "messages": MESSAGES})
+
+    assert response.status_code == 400
+    assert response.json() == bare
