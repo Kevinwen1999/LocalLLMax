@@ -2,8 +2,9 @@
 
 Each conversation states facts early (names, decisions, constraints, numbers, code
 identifiers), changes one and retracts another along the way, and pastes long filler between
-them so the early turns go through one compaction and then several. A few facts are stated
-late, so they are still in view when asked about: those check the questions, not the memory.
+them. Facts stated early go through several compactions before they are asked about, facts
+stated midway through the later pastes one or two, and the last ones none: those are still in
+view, and check the questions rather than the memory.
 
 A fact belongs to the turn that states its current value (for an updated fact, the update),
 which is what the eval counts compactions from.
@@ -52,10 +53,15 @@ class PlantedConversation:
         return [fact for turn in self.turns if isinstance(turn, Turn) for fact in turn.facts]
 
 
+# Characters per token in the main model's tokenizer, roughly, for each style of filler.
+CHARS_PER_TOKEN = {"code": 3, "notes": 4}
+
+
 def filler_text(conversation: PlantedConversation, filler: Filler, tokens: int) -> str:
-    """The filler paste, about `tokens` long (4 characters a token), the same on every run."""
+    """The filler paste, about `tokens` long, the same on every run."""
     rng = random.Random(f"{conversation.name}-{filler.seed}")
-    body = _code(rng, tokens * 4) if conversation.filler_style == "code" else _notes(rng, tokens * 4)
+    chars = tokens * CHARS_PER_TOKEN[conversation.filler_style]
+    body = _code(rng, chars) if conversation.filler_style == "code" else _notes(rng, chars)
     return f"{conversation.filler_request}\n\n{body}"
 
 
@@ -149,7 +155,12 @@ CODING = PlantedConversation(
             (Fact("retracted", "Does the service expose a metrics endpoint, and on which port?",
                   "No: the metrics endpoint was dropped from the plan"),),
         ),
-        *_filler(8, 4),
+        *_filler(4, 4),
+        Turn(
+            "The relay's public HTTPS listener should be on port 8443. Show the server setup.",
+            (Fact("number", "Which port does the relay's public HTTPS listener use?", "8443"),),
+        ),
+        *_filler(4, 8),
         Turn(
             "Each delivery attempt should time out after 12 seconds. Where does that timeout go?",
             (Fact("number", "How long may a single delivery attempt take before it times out?", "12 seconds"),),
@@ -197,7 +208,12 @@ RESEARCH = PlantedConversation(
             (Fact("retracted", "Does the paper still have a section comparing green roofs with cool pavements?",
                   "No: that section was dropped because it won't fit"),),
         ),
-        *_filler(8, 4),
+        *_filler(4, 4),
+        Turn(
+            "I've decided to submit the paper to the journal Urban Climate. What does it expect from authors?",
+            (Fact("decision", "Which journal is the user submitting the paper to?", "Urban Climate"),),
+        ),
+        *_filler(4, 8),
         Turn(
             "My co-author on the paper is Dr. Okafor. How should we split the writing?",
             (Fact("name", "Who is the user's co-author?", "Dr. Okafor"),),

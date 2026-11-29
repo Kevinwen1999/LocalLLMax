@@ -109,9 +109,14 @@ class LogTail:
 def stream_events(client: httpx.Client, url: str, body: dict[str, Any]) -> Iterator[dict[str, Any]]:
     with client.stream("POST", url, json=body) as r:
         r.raise_for_status()
-        for line in r.iter_lines():
-            if line.startswith("data: ") and line != "data: [DONE]":
-                yield json.loads(line[len("data: "):])
+        yield from sse_events(r)
+
+
+def sse_events(response: httpx.Response) -> Iterator[dict[str, Any]]:
+    """The decoded events of a streamed Chat Completions response."""
+    for line in response.iter_lines():
+        if line.startswith("data: ") and line != "data: [DONE]":
+            yield json.loads(line[len("data: "):])
 
 
 def read_reply(events: Iterator[dict[str, Any]], started: float, reply: Reply | None = None) -> Reply:

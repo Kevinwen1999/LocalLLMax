@@ -2,23 +2,25 @@
 
     python -m evals.recall [--config localllmax.toml] [--profiles a,b] [--longmemeval 6]
 
-Needs `python -m localllmax up` running. It:
+Needs `python -m localllmax up` running, with the same config. It:
 
 1. replays the planted-fact conversations (evals/planted.py) under every profile, or the ones
-   `--profiles` names. Long pastes push the early turns through one compaction and then
-   several. Each fact is then asked about on its own, as a branch of the final history, so
-   one answer can't help another. The passthrough profile keeps the whole history and serves
-   as the no-compaction baseline.
+   `--profiles` names. Long pastes push the facts through several compactions, one or two,
+   or none. Each fact is then asked about on its own, as a branch of the final history, so
+   one answer never sees another. The passthrough profile keeps the whole history and serves
+   as the baseline without compaction.
 2. runs a LongMemEval subset (Wu et al., ICLR 2025; data/longmemeval/longmemeval_s_cleaned.json,
-   see the README for the download) through the managed profile. Each question's chat history
-   is fed in session by session, as one managed conversation that compacts as it goes, and
-   then the question is asked.
-3. has the main model judge every answer (after all conversations, so judging never evicts
-   their cache), with LongMemEval's own judge prompts.
+   see the README for the download) through the managed profile. LongMemEval calls the chats
+   of a question's history "sessions": they are fed in, oldest first, as one managed
+   conversation that compacts as it goes, and then the question is asked.
+3. has the main model judge every answer, after all conversations (so judging never evicts
+   their cache), with LongMemEval's own judge prompts and protocol. LongMemEval's published
+   numbers use GPT-4o as the judge; here the judge is the model under test, so they compare
+   only loosely.
 
 The report in evals/reports/ gives recall per profile, per fact type and per number of
-compactions the fact went through, alongside time to first token and cache-hit percentage,
-and lists every miss with its fact, question and answer.
+compactions the fact went through, alongside time to first token, cache-hit percentage and
+loop rate, and lists every miss with its question, correct answer and the answer given.
 """
 
 from __future__ import annotations
@@ -28,17 +30,18 @@ import json
 import statistics
 import time
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
 from evals.planted import PLANTED, Fact, Filler, PlantedConversation, filler_text
-from evals.runtime import Reply, mean_or_none, percent, read_reply
-from localllmax.config import load_config
+from evals.runtime import LogTail, Reply, mean_or_none, percent, read_reply, sse_events
+from localllmax.config import Config, load_config
+from localllmax.governor import LOOP_ENDED_LOG
 
 LONGMEMEVAL_PATH = Path("data/longmemeval/longmemeval_s_cleaned.json")
 LONGMEMEVAL_TYPES = (
@@ -49,12 +52,14 @@ LONGMEMEVAL_TYPES = (
     "knowledge-update",
     "temporal-reasoning",
 )
-# The chat history fed to the managed profile in pieces of about this many characters (some
-# 6K tokens), each closed by a short request, so the prompt never outgrows what compaction
-# brings back under the trigger.
+# A question's history is fed to the managed profile in pieces of about this many characters
+# (some 6K tokens), each closed by a short request, and compaction finishes before the next
+# piece, so the prompt never outgrows the main model's context.
 INGEST_CHARS = 24_000
 INGEST_REQUEST = "[End of this part of our chat history. Reply with just OK.]"
 CONVERSATION_HEADER = "X-Conversation-Id"
+
+Suite = Literal["planted", "longmemeval"]
 
 
 @dataclass
@@ -62,22 +67,27 @@ class Answer:
     """One question asked of a profile, and what it answered."""
 
     profile: str
-    source: str  # the planted conversation, or the LongMemEval question id
-    kind: str  # the fact type, or the LongMemEval question type
+    suite: Suite
+    # The planted conversation, or the LongMemEval question id.
+    source: str
+    # The fact type, or the LongMemEval question type.
+    kind: str
     question: str
     expected: str
     reply: Reply
-    # How many compactions the fact went through before it was asked about (None: not managed).
+    judge_prompt: str
+    # How many compactions the fact had gone through when asked about: for a planted fact,
+    # those since it left the model's view; for LongMemEval, all of the conversation's. None
+    # for a profile that doesn't compact.
     compactions: int | None = None
-    judge_prompt: str = ""
     correct: bool | None = None
 
 
 @dataclass
-class Run:
-    answers: list[Answer] = field(default_factory=list)
-    # Every conversation turn's reply, for time to first token and cache hits.
-    turns: dict[str, list[Reply]] = field(default_factory=lambda: defaultdict(list))
+class Failure:
+    profile: str
+    source: str
+    error: str
 
 
 # --- Talking to the proxy ---------------------------------------------------------------
@@ -88,19 +98,20 @@ class Proxy:
         self.client = client
         self.url = url
 
-    def chat(self, profile: str, messages: list[dict[str, Any]], **extra: Any) -> tuple[Reply, str | None]:
-        """A streamed request; the reply and the managed conversation it went to."""
+    def chat(
+        self, profile: str, messages: list[dict[str, Any]], *, conversation_id: str | None = None, **extra: Any
+    ) -> tuple[Reply, str | None]:
+        """A streamed request; the reply, and the managed conversation it went to."""
         body = {"model": profile, "messages": messages, "stream": True, "stream_options": {"include_usage": True}}
-        headers = {}
-        if conversation := extra.pop("conversation_id", None):
-            headers[CONVERSATION_HEADER] = conversation
-        body.update(extra)
+        headers = {CONVERSATION_HEADER: conversation_id} if conversation_id else {}
         started = time.perf_counter()
-        with self.client.stream("POST", f"{self.url}/v1/chat/completions", json=body, headers=headers) as r:
-            r.raise_for_status()
-            conversation_id = r.headers.get(CONVERSATION_HEADER)
-            reply = read_reply(_events(r), started)
-        return reply, conversation_id
+        with self.client.stream(
+            "POST", f"{self.url}/v1/chat/completions", json={**body, **extra}, headers=headers
+        ) as r:
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}: {r.read().decode(errors='replace')[:300]}")
+            reply = read_reply(sse_events(r), started)
+            return reply, r.headers.get(CONVERSATION_HEADER)
 
     def wait_for_background(self) -> None:
         self.client.post(f"{self.url}/admin/background/wait").raise_for_status()
@@ -112,14 +123,8 @@ class Proxy:
         return found
 
 
-def _events(response: httpx.Response) -> Any:
-    for line in response.iter_lines():
-        if line.startswith("data: ") and line != "data: [DONE]":
-            yield json.loads(line[len("data: "):])
-
-
-def echoed(reply: Reply) -> dict[str, Any]:
-    """The reply as the harness sends it back next turn."""
+def as_echoed(reply: Reply) -> dict[str, Any]:
+    """The reply as the harness sends it back on the next turn."""
     return {"role": "assistant", "content": reply.content, "reasoning_content": reply.reasoning}
 
 
@@ -128,58 +133,121 @@ def compactions_since(snapshots: list[dict[str, Any]], message_index: int) -> in
     return sum(1 for s in snapshots if s["compacted_through"] > message_index)
 
 
-# --- 1. Planted facts -------------------------------------------------------------------
+@dataclass
+class Evaluation:
+    proxy: Proxy
+    config: Config
+    run_id: str
+    # The reasoning_effort for scripted turns (never raising a profile that thinks less), and
+    # for questions (None: each profile's own default, which is what's being measured).
+    turn_effort: str
+    question_effort: str | None
+    answers: list[Answer] = field(default_factory=list)
+    failures: list[Failure] = field(default_factory=list)
+    # Each planted conversation's turn replies, by profile, for time to first token, cache
+    # hits and loops.
+    turns: dict[str, list[list[Reply]]] = field(default_factory=lambda: defaultdict(list))
 
+    def turn_thinking(self, profile: str) -> dict[str, Any]:
+        if self.config.profiles[profile].default_thinking_level == "off":
+            return {}
+        return {"reasoning_effort": self.turn_effort}
 
-def run_planted(
-    proxy: Proxy, run: Run, profile: str, conversation: PlantedConversation, run_id: str, filler_tokens: int,
-    reasoning: dict[str, Any],
-) -> None:
-    # A system prompt of its own, so this run never matches an earlier one's stored conversation.
-    system = f"{conversation.system}\n\n(Eval run {run_id}, {profile}.)"
-    messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
-    planted_at: dict[Fact, int] = {}
-    conversation_id = None
-    for number, turn in enumerate(conversation.turns, start=1):
-        text = filler_text(conversation, turn, filler_tokens) if isinstance(turn, Filler) else turn.text
-        if not isinstance(turn, Filler):
-            planted_at.update({fact: len(messages) for fact in turn.facts})
-        messages.append({"role": "user", "content": text})
-        reply, conversation_id = proxy.chat(profile, messages, **reasoning)
-        run.turns[profile].append(reply)
-        messages.append(echoed(reply))
-        print(f"  {profile} {conversation.name} turn {number}: ttft={reply.ttft_s or 0:.2f}s hit={percent(reply.cache_hit)}")
+    def question_thinking(self) -> dict[str, Any]:
+        return {"reasoning_effort": self.question_effort} if self.question_effort else {}
 
-    snapshots: list[dict[str, Any]] = []
-    if conversation_id is not None:
-        proxy.wait_for_background()  # let the last compaction land, so every question sees the same memory
-        snapshots = proxy.snapshots(conversation_id)
-    for fact in conversation.facts:
-        # Each question is a branch of the final history: the answers never see each other.
-        reply, _ = proxy.chat(profile, [*messages, {"role": "user", "content": fact.question}], **reasoning)
-        compactions = compactions_since(snapshots, planted_at[fact]) if conversation_id else None
-        run.answers.append(
-            Answer(profile, conversation.name, fact.kind, fact.question, fact.answer, reply, compactions,
-                   judge_prompt=planted_judge_prompt(fact, reply.content))
+    def attempt(self, profile: str, source: str, run: Callable[[], None]) -> None:
+        """Run one conversation; a failure is reported, and the rest of the eval goes on."""
+        try:
+            run()
+        except (httpx.HTTPError, RuntimeError) as exc:
+            print(f"  FAILED {profile} {source}: {exc}")
+            self.failures.append(Failure(profile, source, str(exc)))
+
+    # --- 1. Planted facts ---------------------------------------------------------------
+
+    def planted(self, profile: str, conversation: PlantedConversation, filler_tokens: int) -> None:
+        # A system prompt of its own, so this run never matches an earlier run's stored conversation.
+        system = f"{conversation.system}\n\n(Eval run {self.run_id}, {profile}.)"
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
+        planted_at: dict[Fact, int] = {}
+        replies: list[Reply] = []
+        self.turns[profile].append(replies)
+        conversation_id = None
+        for number, turn in enumerate(conversation.turns, start=1):
+            if isinstance(turn, Filler):
+                text = filler_text(conversation, turn, filler_tokens)
+            else:
+                text = turn.text
+                planted_at.update({fact: len(messages) for fact in turn.facts})
+            messages.append({"role": "user", "content": text})
+            reply, conversation_id = self.proxy.chat(profile, messages, **self.turn_thinking(profile))
+            replies.append(reply)
+            messages.append(as_echoed(reply))
+            print(f"  {profile} {conversation.name} turn {number}: ttft={reply.ttft_s or 0:.2f}s "
+                  f"hit={percent(reply.cache_hit)}")
+
+        for fact in conversation.facts:
+            compactions = None
+            if conversation_id is not None:
+                # Every question sees the memory as compaction has settled it, and counts that.
+                self.proxy.wait_for_background()
+                compactions = compactions_since(self.proxy.snapshots(conversation_id), planted_at[fact])
+            # Each question is a branch of the final history: the answers never see each other.
+            reply, _ = self.proxy.chat(
+                profile, [*messages, {"role": "user", "content": fact.question}], **self.question_thinking()
+            )
+            self.answers.append(Answer(
+                profile, "planted", conversation.name, fact.kind, fact.question, fact.answer, reply,
+                judge_prompt=judge_template(fact.kind).format(fact.question, fact.answer, reply.content),
+                compactions=compactions,
+            ))
+            print(f"    asked ({fact.kind}, {compactions} compactions): {fact.question}")
+
+    # --- 2. LongMemEval -----------------------------------------------------------------
+
+    def longmemeval(self, profile: str, item: dict[str, Any]) -> None:
+        conversation_id = f"lme-{self.run_id}-{item['question_id']}"
+        messages: list[dict[str, Any]] = [{"role": "system", "content": "You are a helpful assistant."}]
+        pending: list[dict[str, Any]] = []
+        sessions = list(zip(item["haystack_sessions"], item["haystack_dates"]))
+        for number, (session, date) in enumerate(sessions, start=1):
+            pending += session_messages(session, date)
+            if sum(len(m["content"]) for m in pending) < INGEST_CHARS and number < len(sessions):
+                continue
+            messages += [*pending, {"role": "user", "content": INGEST_REQUEST}]
+            pending.clear()
+            reply, _ = self.proxy.chat(
+                profile, messages, conversation_id=conversation_id, max_tokens=16, reasoning_effort="none"
+            )
+            messages.append({"role": "assistant", "content": reply.content})
+            self.proxy.wait_for_background()
+            print(f"  longmemeval {item['question_id']}: {number}/{len(sessions)} sessions in")
+
+        question = f"[Today is {item['question_date']}.] {item['question']}"
+        reply, _ = self.proxy.chat(
+            profile, [*messages, {"role": "user", "content": question}],
+            conversation_id=conversation_id, **self.question_thinking(),
         )
-        print(f"    asked ({fact.kind}, {compactions} compactions): {fact.question}")
+        expected = str(item["answer"])  # some answers are numbers
+        template = JUDGE_ABSTENTION if is_abstention(item) else judge_template(item["question_type"])
+        self.answers.append(Answer(
+            profile, "longmemeval", item["question_id"], item["question_type"], item["question"], expected, reply,
+            judge_prompt=template.format(item["question"], expected, reply.content),
+            compactions=len(self.proxy.snapshots(conversation_id)),
+        ))
+        print(f"    asked ({item['question_type']}): {item['question']}")
 
 
-def planted_judge_prompt(fact: Fact, response: str) -> str:
-    template = JUDGE_KNOWLEDGE_UPDATE if fact.kind == "updated" else JUDGE_DEFAULT
-    return template.format(fact.question, fact.answer, response)
-
-
-# --- 2. LongMemEval ---------------------------------------------------------------------
+def is_abstention(item: dict[str, Any]) -> bool:
+    """LongMemEval marks its unanswerable questions by the id."""
+    return str(item["question_id"]).endswith("_abs")
 
 
 def longmemeval_subset(path: Path, count: int) -> list[dict[str, Any]]:
     """`count` questions, taking each question type in turn (lowest question id first), so a
-    small subset covers every type. Abstention questions are left out."""
-    items = sorted(
-        (item for item in json.loads(path.read_text(encoding="utf-8")) if not item["question_id"].endswith("_abs")),
-        key=lambda item: item["question_id"],
-    )
+    small subset covers every type."""
+    items = sorted(json.loads(path.read_text(encoding="utf-8")), key=lambda item: item["question_id"])
     by_type = {kind: [item for item in items if item["question_type"] == kind] for kind in LONGMEMEVAL_TYPES}
     chosen: list[dict[str, Any]] = []
     while len(chosen) < count and any(by_type.values()):
@@ -190,7 +258,7 @@ def longmemeval_subset(path: Path, count: int) -> list[dict[str, Any]]:
 
 
 def session_messages(session: list[dict[str, Any]], date: str) -> list[dict[str, Any]]:
-    """A haystack session as chat messages, its date written into the first user message."""
+    """One of LongMemEval's sessions as chat messages, its date written into the first user message."""
     turns = [{"role": t["role"], "content": str(t["content"])} for t in session]
     marker = f"[Chat session on {date}]"
     if turns and turns[0]["role"] == "user":
@@ -199,46 +267,10 @@ def session_messages(session: list[dict[str, Any]], date: str) -> list[dict[str,
     return [{"role": "user", "content": marker}, *turns]
 
 
-def run_longmemeval(proxy: Proxy, run: Run, profile: str, item: dict[str, Any], run_id: str,
-                    reasoning: dict[str, Any]) -> None:
-    conversation_id = f"lme-{run_id}-{item['question_id']}"
-    messages: list[dict[str, Any]] = [{"role": "system", "content": "You are a helpful assistant."}]
-    pending: list[dict[str, Any]] = []
-
-    def ingest() -> None:
-        messages.extend([*pending, {"role": "user", "content": INGEST_REQUEST}])
-        pending.clear()
-        reply, _ = proxy.chat(profile, messages, conversation_id=conversation_id,
-                              max_tokens=16, reasoning_effort="none")
-        messages.append({"role": "assistant", "content": reply.content})
-        # Feeding history in faster than compaction keeps up would overflow the main model.
-        proxy.wait_for_background()
-
-    sessions = list(zip(item["haystack_sessions"], item["haystack_dates"]))
-    for number, (session, date) in enumerate(sessions, start=1):
-        pending += session_messages(session, date)
-        if sum(len(m["content"]) for m in pending) >= INGEST_CHARS or number == len(sessions):
-            ingest()
-            print(f"  longmemeval {item['question_id']}: {number}/{len(sessions)} sessions in")
-
-    question = f"[Today is {item['question_date']}.] {item['question']}"
-    reply, _ = proxy.chat(profile, [*messages, {"role": "user", "content": question}],
-                          conversation_id=conversation_id, **reasoning)
-    run.turns[profile].append(reply)
-    expected = str(item["answer"])
-    kind = item["question_type"]
-    run.answers.append(
-        Answer(profile, item["question_id"], kind, item["question"], expected, reply,
-               compactions=len(proxy.snapshots(conversation_id)),
-               judge_prompt=LONGMEMEVAL_JUDGES[kind].format(item["question"], expected, reply.content))
-    )
-    print(f"    asked ({kind}): {item['question']}")
-
-
 # --- 3. Judging -------------------------------------------------------------------------
 
 # The judge prompts of LongMemEval's evaluate_qa.py (github.com/xiaowu0162/LongMemEval, MIT
-# licence), verbatim. Planted facts use the default and knowledge-update ones.
+# licence), verbatim.
 JUDGE_DEFAULT = (
     "I will give you a question, a correct answer, and a response from a model. Please answer yes if the response "
     "contains the correct answer. Otherwise, answer no. If the response is equivalent to the correct answer or "
@@ -270,19 +302,30 @@ JUDGE_PREFERENCE = (
     "personal information correctly.\n\nQuestion: {}\n\nRubric: {}\n\nModel Response: {}\n\nIs the model response "
     "correct? Answer yes or no only."
 )
-LONGMEMEVAL_JUDGES = {
-    "single-session-user": JUDGE_DEFAULT,
-    "single-session-assistant": JUDGE_DEFAULT,
-    "multi-session": JUDGE_DEFAULT,
+JUDGE_ABSTENTION = (
+    "I will give you an unanswerable question, an explanation, and a response from a model. Please answer yes if the "
+    "model correctly identifies the question as unanswerable. The model could say that the information is "
+    "incomplete, or some other information is given but the asked information is not.\n\nQuestion: {}\n\n"
+    "Explanation: {}\n\nModel Response: {}\n\nDoes the model correctly identify the question as unanswerable? Answer "
+    "yes or no only."
+)
+# The judge prompt for each LongMemEval question type and planted fact type; any other gets
+# the default. An updated fact is judged as LongMemEval judges a knowledge update.
+JUDGES = {
     "temporal-reasoning": JUDGE_TEMPORAL,
     "knowledge-update": JUDGE_KNOWLEDGE_UPDATE,
+    "updated": JUDGE_KNOWLEDGE_UPDATE,
     "single-session-preference": JUDGE_PREFERENCE,
 }
 
 
+def judge_template(kind: str) -> str:
+    return JUDGES.get(kind, JUDGE_DEFAULT)
+
+
 def judge(client: httpx.Client, engine: str, answers: list[Answer]) -> None:
-    """The main model, thinking off, answers each judge prompt yes or no (as LongMemEval does:
-    temperature 0, 10 tokens, 'yes' anywhere in the reply)."""
+    """The main model, thinking off, answers each judge prompt yes or no, as LongMemEval's
+    judge does: temperature 0, at most 10 tokens, and 'yes' anywhere in the reply."""
     for answer in answers:
         r = client.post(
             f"{engine}/v1/chat/completions",
@@ -301,7 +344,19 @@ def judge(client: httpx.Client, engine: str, answers: list[Answer]) -> None:
 # --- Report -----------------------------------------------------------------------------
 
 
-def recall(answers: list[Answer]) -> str:
+@dataclass(frozen=True)
+class Settings:
+    """What a run was configured with, for the report's header."""
+
+    config_path: Path
+    filler_tokens: int
+    turn_effort: str
+    question_effort: str | None
+    longmemeval_count: int
+
+
+def recall_cell(answers: list[Answer]) -> str:
+    """Right out of judged, as a table cell."""
     judged = [a for a in answers if a.correct is not None]
     if not judged:
         return "-"
@@ -311,62 +366,82 @@ def recall(answers: list[Answer]) -> str:
 
 def compaction_bucket(answer: Answer) -> str:
     if answer.compactions is None:
-        return "not compacted (passthrough)"
+        return "no compaction (passthrough)"
     if answer.compactions == 0:
-        return "still in view"
+        return "0: still in view"
     return "1 compaction" if answer.compactions == 1 else "2+ compactions"
 
 
-def grouped(answers: list[Answer], key: Callable[[Answer], str]) -> dict[str, list[Answer]]:
-    groups: dict[str, list[Answer]] = defaultdict(list)
+def recall_table(title: str, answers: list[Answer], key: Callable[[Answer], str], profiles: list[str]) -> list[str]:
+    """Recall for each value of `key` (rows) and each profile (columns)."""
+    rows: dict[str, list[Answer]] = defaultdict(list)
     for answer in answers:
-        groups[key(answer)].append(answer)
-    return dict(sorted(groups.items()))
-
-
-def table(title: str, answers: list[Answer], key: Callable[[Answer], str], profiles: list[str]) -> list[str]:
-    groups = grouped(answers, key)
+        rows[key(answer)].append(answer)
     out = [f"### {title}", "", "| | " + " | ".join(profiles) + " |", "|---|" + "---|" * len(profiles)]
-    for name, group in groups.items():
-        out.append(f"| {name} | " + " | ".join(recall([a for a in group if a.profile == p]) for p in profiles) + " |")
+    for name, row in sorted(rows.items()):
+        out.append(f"| {name} | " + " | ".join(recall_cell([a for a in row if a.profile == p]) for p in profiles) + " |")
     return [*out, ""]
 
 
-def render(config_path: Path, run: Run, args: argparse.Namespace) -> str:
-    profiles = sorted({a.profile for a in run.answers})
-    names = {c.name for c in PLANTED}
-    planted = [a for a in run.answers if a.source in names]
-    longmemeval = [a for a in run.answers if a.source not in names]
+def loops_ended(replies: Iterable[Reply], proxy_log: str) -> int:
+    ended = {line.split("completion=")[1].split()[0] for line in proxy_log.splitlines()
+             if LOOP_ENDED_LOG in line and "completion=" in line}
+    return sum(1 for reply in replies if reply.completion_id in ended)
+
+
+def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
+    answers = evaluation.answers
+    profiles = sorted({a.profile for a in answers} | set(evaluation.turns))
+    planted = [a for a in answers if a.suite == "planted"]
+    longmemeval = [a for a in answers if a.suite == "longmemeval"]
     out = [
         f"# Recall eval {datetime.now():%Y-%m-%d %H:%M}",
         "",
-        f"Config: `{config_path}`. Filler: {args.filler_tokens} tokens per paste. Reasoning effort: "
-        f"{args.reasoning_effort or 'each profile default'}. LongMemEval questions: {args.longmemeval}.",
+        f"Config: `{settings.config_path}`. Filler pastes: {settings.filler_tokens} tokens. Scripted turns: "
+        f"`reasoning_effort` {settings.turn_effort} (unless the profile has thinking off). Questions: "
+        f"{settings.question_effort or 'the default thinking level of each profile'}. LongMemEval questions: "
+        f"{settings.longmemeval_count}. The judge is the main model, not LongMemEval's GPT-4o, so those numbers "
+        "compare only loosely with published ones.",
         "",
         "## Per profile",
         "",
-        "| Profile | Planted facts | LongMemEval | TTFT median (s) | Cache hit, turns 2+ |",
-        "|---|---|---|---|---|",
+        "TTFT, cache hits and loops are over the planted conversations' turns; cache hits leave out each "
+        "conversation's first turn.",
+        "",
+        "| Profile | Planted facts | LongMemEval | TTFT median (s) | Cache hit, turns 2+ | Loops ended |",
+        "|---|---|---|---|---|---|",
     ]
     for profile in profiles:
-        replies = run.turns[profile]
+        conversations = evaluation.turns.get(profile, [])
+        replies = [r for c in conversations for r in c]
         ttfts = [r.ttft_s for r in replies if r.ttft_s is not None]
-        hits = [h for r in replies[1:] if (h := r.cache_hit) is not None]
+        hits = [h for c in conversations for r in c[1:] if (h := r.cache_hit) is not None]
         out.append(
-            f"| {profile} | {recall([a for a in planted if a.profile == profile])} | "
-            f"{recall([a for a in longmemeval if a.profile == profile])} | "
-            f"{statistics.median(ttfts) if ttfts else 0:.2f} | {percent(mean_or_none(hits, 2))} |"
+            f"| {profile} | {recall_cell([a for a in planted if a.profile == profile])} | "
+            f"{recall_cell([a for a in longmemeval if a.profile == profile])} | "
+            f"{statistics.median(ttfts) if ttfts else 0:.2f} | {percent(mean_or_none(hits, 2))} | "
+            f"{loops_ended(replies, proxy_log)}/{len(replies)} |"
         )
     out += [""]
     if planted:
         out += ["## Planted facts", ""]
-        out += table("By fact type", planted, lambda a: a.kind, profiles)
-        out += table("By compactions the fact went through", planted, compaction_bucket, profiles)
+        out += recall_table(
+            "By fact type (facts out of view when asked; all facts for passthrough)",
+            [a for a in planted if a.compactions != 0], lambda a: a.kind, profiles,
+        )
+        out += recall_table("By compactions the fact went through", planted, compaction_bucket, profiles)
     if longmemeval:
         out += ["## LongMemEval", ""]
-        out += table("By question type", longmemeval, lambda a: a.kind, profiles)
-    misses = [a for a in run.answers if a.correct is False]
+        out += recall_table(
+            "By question type", longmemeval, lambda a: a.kind + (" (abstention)" if a.source.endswith("_abs") else ""),
+            profiles,
+        )
+    if evaluation.failures:
+        out += ["## Failed conversations", ""]
+        out += [f"- {f.profile} / {f.source}: {f.error}" for f in evaluation.failures]
+        out += [""]
     out += ["## Misses", ""]
+    misses = [a for a in answers if a.correct is False]
     if not misses:
         out += ["None.", ""]
     for a in misses:
@@ -386,37 +461,42 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="evals.recall")
     parser.add_argument("--config", type=Path, default=Path("localllmax.toml"))
     parser.add_argument("--profiles", help="comma-separated profiles for the planted facts (default: all)")
-    parser.add_argument("--reasoning-effort", help="sent with every turn and question (default: each profile's own)")
-    parser.add_argument("--filler-tokens", type=int, default=3000, help="size of each filler paste")
+    parser.add_argument("--turn-effort", default="low", help="reasoning_effort for scripted turns")
+    parser.add_argument("--question-effort", help="reasoning_effort for questions (default: each profile's own)")
+    parser.add_argument("--filler-tokens", type=int, default=2500, help="size of each filler paste")
     parser.add_argument("--longmemeval", type=int, default=6, help="LongMemEval questions to run (0 to skip)")
     parser.add_argument("--longmemeval-profile", default="qwen3.8-managed")
     parser.add_argument("--skip-planted", action="store_true")
     args = parser.parse_args()
 
     config = load_config(args.config)
+    proxy_log = LogTail(config.log_file("proxy"))
     run_id = f"{datetime.now():%Y%m%d-%H%M%S}"
-    reasoning = {"reasoning_effort": args.reasoning_effort} if args.reasoning_effort else {}
-    run = Run()
     with httpx.Client(timeout=1800) as client:
         proxy = Proxy(client, f"http://{config.proxy.host}:{config.proxy.port}")
+        evaluation = Evaluation(proxy, config, run_id, args.turn_effort, args.question_effort)
         available = [m["id"] for m in client.get(f"{proxy.url}/v1/models").json()["data"]]
         profiles = args.profiles.split(",") if args.profiles else available
         if not args.skip_planted:
             for profile in profiles:
                 for conversation in PLANTED:
-                    run_planted(proxy, run, profile, conversation, run_id, args.filler_tokens, reasoning)
+                    evaluation.attempt(profile, conversation.name, lambda: evaluation.planted(
+                        profile, conversation, args.filler_tokens))
         if args.longmemeval:
             if not LONGMEMEVAL_PATH.exists():
                 raise SystemExit(f"{LONGMEMEVAL_PATH} is missing; see the README for the download.")
             for item in longmemeval_subset(LONGMEMEVAL_PATH, args.longmemeval):
-                run_longmemeval(proxy, run, args.longmemeval_profile, item, run_id, reasoning)
-        print(f"judging {len(run.answers)} answers")
-        judge(client, config.upstreams["main"].url, run.answers)
+                evaluation.attempt(args.longmemeval_profile, item["question_id"], lambda: evaluation.longmemeval(
+                    args.longmemeval_profile, item))
+        print(f"judging {len(evaluation.answers)} answers")
+        judge(client, config.upstreams["main"].url, evaluation.answers)
 
+    time.sleep(1)  # let the proxy flush its log
+    settings = Settings(args.config, args.filler_tokens, args.turn_effort, args.question_effort, args.longmemeval)
     report_dir = Path("evals/reports")
     report_dir.mkdir(parents=True, exist_ok=True)
     path = report_dir / f"recall-{run_id}.md"
-    path.write_text(render(args.config, run, args), encoding="utf-8")
+    path.write_text(render(settings, evaluation, proxy_log.read()), encoding="utf-8")
     print(f"report: {path}")
 
 
