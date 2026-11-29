@@ -75,9 +75,11 @@ class Embedder:
         """Embed these messages and store their embeddings."""
         chunked = [document_chunks(searchable_text(stored.message).content) for stored in batch]
         vectors = iter(await self._embed([chunk for chunks in chunked for chunk in chunks]))
+        embeddings = {}
         for stored, chunks in zip(batch, chunked):
             own = [next(vectors) for _ in chunks]
-            self._store.set_embedding(stored.ref, _weighted_average(own, [len(chunk) for chunk in chunks]))
+            embeddings[stored.ref] = _weighted_average(own, [len(chunk) for chunk in chunks])
+        self._store.set_embeddings(embeddings)
 
     async def _embed(self, chunks: list[str]) -> list[list[float]]:
         """One vector per chunk, embedded as a document."""

@@ -6,6 +6,7 @@ import contextlib
 import json
 import sqlite3
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -153,22 +154,44 @@ async def test_without_sqlite_vec_embeddings_go_to_their_blobs_and_fill_its_tabl
         assert (details["embedded_count"], details["vector_count"]) == (9, 9)
 
 
-async def test_an_existing_store_s_messages_are_indexed_at_startup_and_embedded_after_a_turn(
-    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer, embeddings: FakeLlamaServer
+OLD_CONVERSATION = {"old": [SYSTEM, ASK, reply("Use SQLite.")]}
+
+
+def write_store_from_before_retrieval(
+    tmp_path: Path, conversations: dict[str, list[dict[str, Any]]] = OLD_CONVERSATION
 ) -> None:
-    # A store written before full-text indexing and embeddings existed.
+    """The proxy's store file as written before full-text indexing and embeddings existed,
+    holding these conversations (by default "old": the system prompt, ASK and one reply)."""
     (tmp_path / "data").mkdir()
     with contextlib.closing(sqlite3.connect(tmp_path / "data" / "localllmax.db")) as db, db:
         db.executescript(
             "CREATE TABLE conversations (id TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (datetime('now')));"
             "CREATE TABLE transcript (conversation_id TEXT NOT NULL REFERENCES conversations(id),"
             " seq INTEGER NOT NULL, message TEXT NOT NULL, PRIMARY KEY (conversation_id, seq));"
-            "INSERT INTO conversations (id) VALUES ('old');"
         )
+        db.executemany("INSERT INTO conversations (id) VALUES (?)", [(id_,) for id_ in conversations])
         db.executemany(
-            "INSERT INTO transcript (conversation_id, seq, message) VALUES ('old', ?, ?)",
-            [(seq, json.dumps(m)) for seq, m in enumerate([SYSTEM, ASK, reply("Use SQLite.")])],
+            "INSERT INTO transcript (conversation_id, seq, message) VALUES (?, ?, ?)",
+            [(id_, seq, json.dumps(m)) for id_, messages in conversations.items() for seq, m in enumerate(messages)],
         )
+
+
+async def test_an_existing_store_s_messages_are_embedded_at_startup(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer, embeddings: FakeLlamaServer
+) -> None:
+    write_store_from_before_retrieval(tmp_path)
+
+    async with make_proxy(tmp_path, upstreams(engine, worker, embeddings), config=EMBEDDING_CONFIG) as proxy:
+        await wait_for_background(proxy)
+
+        details = await conversation_details(proxy, "old")
+        assert (details["embedded_count"], details["vector_count"]) == (3, 3)
+
+
+async def test_an_existing_store_s_messages_are_indexed_at_startup_and_embedded_after_a_turn(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer, embeddings: FakeLlamaServer
+) -> None:
+    write_store_from_before_retrieval(tmp_path)
     engine.reply_json(completion("Two tables.", "Keep it small."))
 
     async with make_proxy(tmp_path, upstreams(engine, worker, embeddings), config=EMBEDDING_CONFIG) as proxy:
@@ -214,3 +237,27 @@ async def test_a_message_the_embeddings_upstream_refuses_does_not_hold_up_the_ot
     await wait_for_background(embedding_proxy)
 
     assert (await conversation_details(embedding_proxy, conversation))["embedded_count"] == 4
+
+
+async def test_startup_and_the_conversation_list_stay_fast_with_thousands_of_embedded_messages(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer, embeddings: FakeLlamaServer
+) -> None:
+    # Fakes hold a few messages per conversation; costs that grow per message only show here.
+    # A lookup per message in sqlite-vec's table took about 1.4 s for this store; the budget
+    # leaves CI room while catching that.
+    budget_seconds = 0.5
+    conversations = {f"c{n}": [SYSTEM, *(user(f"Question {n}.{k}?") for k in range(99))] for n in range(30)}
+    write_store_from_before_retrieval(tmp_path, conversations)
+    async with make_proxy(tmp_path, upstreams(engine, worker, embeddings), config=EMBEDDING_CONFIG) as proxy:
+        await wait_for_background(proxy)
+
+    started = time.perf_counter()
+    async with make_proxy(tmp_path, upstreams(engine, worker, embeddings), config=EMBEDDING_CONFIG) as proxy:
+        startup = time.perf_counter() - started
+        started = time.perf_counter()
+        listed = (await proxy.get("/admin/conversations")).json()["conversations"]
+        listing = time.perf_counter() - started
+
+    assert sum(c["vector_count"] for c in listed) == 3000
+    assert startup < budget_seconds, f"startup took {startup:.2f} s"
+    assert listing < budget_seconds, f"listing conversations took {listing:.2f} s"

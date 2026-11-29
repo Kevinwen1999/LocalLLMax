@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -64,16 +65,20 @@ url = "http://embeddings.fake"
 EMBEDDING_CONFIG = MANAGED_CONFIG + EMBEDDINGS_UPSTREAM
 
 
-def make_proxy(
+@contextlib.asynccontextmanager
+async def make_proxy(
     tmp_path: Path, upstream_transport: httpx.AsyncBaseTransport, *, config: str | Config = BASE_CONFIG
-) -> httpx.AsyncClient:
+) -> AsyncIterator[httpx.AsyncClient]:
     """An HTTP client for a proxy configured with `config` (TOML text, or a Config built in the
-    test), forwarding through `upstream_transport`."""
+    test), forwarding through `upstream_transport`. The proxy starts up and shuts down around
+    it as `serve` runs it, which httpx's ASGI transport alone doesn't do."""
     app = create_app(
         config if isinstance(config, Config) else load_test_config(tmp_path, config),
         upstream_transport=upstream_transport,
     )
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test")
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
+            yield client
 
 
 def load_test_config(tmp_path: Path, config: str = BASE_CONFIG) -> Config:

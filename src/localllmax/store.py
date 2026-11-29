@@ -298,21 +298,23 @@ class Store:
         )
         return [StoredMessage(MessageRef(owner, seq), json.loads(message)) for owner, seq, message in rows]
 
-    def set_embedding(self, ref: MessageRef, embedding: list[float]) -> None:
-        """Store a message's embedding: as its BLOB, and in sqlite-vec's table when it loaded."""
-        if len(embedding) != EMBEDDING_DIMENSIONS:
-            raise ValueError(f"an embedding has {EMBEDDING_DIMENSIONS} dimensions, not {len(embedding)}")
-        blob = struct.pack(f"<{len(embedding)}f", *embedding)
+    def set_embeddings(self, embeddings: dict[MessageRef, list[float]]) -> None:
+        """Store messages' embeddings, in one transaction (one per message would cost a disk
+        sync each): as their BLOBs, and in sqlite-vec's table when it loaded."""
         with self._db:
-            stored = self._db.execute(
-                "UPDATE transcript SET embedding = ? WHERE conversation_id = ? AND seq = ? AND embedding IS NULL",
-                (blob, *ref),
-            ).rowcount
-            if stored:
-                (key,) = self._db.execute(
-                    "SELECT id FROM message_keys WHERE conversation_id = ? AND seq = ?", ref
-                ).fetchone()
-                self._add_to_vector_table([(key, blob)])
+            for ref, embedding in embeddings.items():
+                if len(embedding) != EMBEDDING_DIMENSIONS:
+                    raise ValueError(f"an embedding has {EMBEDDING_DIMENSIONS} dimensions, not {len(embedding)}")
+                blob = struct.pack(f"<{len(embedding)}f", *embedding)
+                stored = self._db.execute(
+                    "UPDATE transcript SET embedding = ? WHERE conversation_id = ? AND seq = ? AND embedding IS NULL",
+                    (blob, *ref),
+                ).rowcount
+                if stored:
+                    (key,) = self._db.execute(
+                        "SELECT id FROM message_keys WHERE conversation_id = ? AND seq = ?", ref
+                    ).fetchone()
+                    self._add_to_vector_table([(key, blob)])
 
     def _add_to_vector_table(self, rows: list[tuple[int, bytes]]) -> None:
         """Copy (message key, embedding BLOB) rows into sqlite-vec's table, if it loaded."""
