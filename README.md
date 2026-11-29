@@ -64,8 +64,8 @@ curl http://127.0.0.1:4000/admin/global-memory                      # read the g
 curl -X PUT http://127.0.0.1:4000/admin/global-memory -H "Content-Type: application/json" `
   -d '{"text": "Prefers Python. Works on Windows."}'                 # replace it
 curl http://127.0.0.1:4000/admin/conversations                      # conversations, with each branch's parent
-curl http://127.0.0.1:4000/admin/conversations/<id>                 # one conversation, with its summary
-curl http://127.0.0.1:4000/admin/conversations/<id>/snapshots       # its summary after each compaction
+curl http://127.0.0.1:4000/admin/conversations/<id>                 # one conversation, with its summary and core memory
+curl http://127.0.0.1:4000/admin/conversations/<id>/snapshots       # its summary and core memory after each compaction
 curl http://127.0.0.1:4000/admin/conversations/<id>/transcript      # its transcript
 curl -X POST http://127.0.0.1:4000/admin/background/wait            # wait until compaction has finished
 ```
@@ -78,6 +78,11 @@ Long conversations are **compacted**: once a conversation's prompt passes
 conversation's summary, in the background after the reply, until the prompt is about
 `compaction_target_tokens` (16K). The transcript keeps every message; the next turn pays one
 full reprocess, and later turns reuse the cache again.
+
+At each compaction the worker also keeps the conversation's **core memory** up to date: the
+durable facts (names, decisions, constraints, preferences) from the turns it folds. It adds new
+facts, updates a fact the conversation has changed and deletes one it retracted. Core memory
+sits in the system prompt between the global memory and the summary.
 
 ## Test
 

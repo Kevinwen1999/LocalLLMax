@@ -45,6 +45,16 @@ default_thinking_level = "off"
 """
 )
 
+# MANAGED_CONFIG with compaction sized for the fake engine's word count (tests/compacting.py):
+# the system prompt line is 6 tokens, each turn 32 (a 10-word question, then a 10-word answer
+# with 10 words of thinking). Four turns pass the trigger; dropping the oldest two brings the
+# prompt under the target.
+COMPACTING_CONFIG = MANAGED_CONFIG + """
+[managed]
+compaction_trigger_tokens = 120
+compaction_target_tokens = 80
+"""
+
 
 def make_proxy(
     tmp_path: Path, upstream_transport: httpx.AsyncBaseTransport, *, config: str | Config = BASE_CONFIG
@@ -92,4 +102,13 @@ async def managed(
 ) -> AsyncIterator[httpx.AsyncClient]:
     """A proxy with the managed profiles, backed by the fake main and worker servers."""
     async with make_proxy(tmp_path, upstreams(engine, worker), config=MANAGED_CONFIG) as client:
+        yield client
+
+
+@pytest.fixture
+async def compacting(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> AsyncIterator[httpx.AsyncClient]:
+    """A managed proxy that compacts after a few short turns."""
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=COMPACTING_CONFIG) as client:
         yield client

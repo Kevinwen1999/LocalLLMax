@@ -1,5 +1,5 @@
-"""The SQLite store: managed conversations' transcripts, branches, summaries and snapshots, and
-the global memory."""
+"""The SQLite store: managed conversations' transcripts, branches, summaries, core memory and
+snapshots, and the global memory."""
 
 from __future__ import annotations
 
@@ -19,7 +19,9 @@ CREATE TABLE IF NOT EXISTS conversations (
     -- Compaction folds the transcript's messages before compacted_through (after the system
     -- prompt) into the summary; the model sees the summary instead of them.
     summary TEXT NOT NULL DEFAULT '',
-    compacted_through INTEGER NOT NULL DEFAULT 0
+    compacted_through INTEGER NOT NULL DEFAULT 0,
+    -- The conversation's core memory: a JSON list of facts, also changed only by compaction.
+    core_memory TEXT NOT NULL DEFAULT '[]'
 );
 -- Every message of a conversation, word for word (reasoning included), as JSON.
 -- prefix_hash fingerprints the messages up to and including this one, so the longest stored
@@ -32,13 +34,14 @@ CREATE TABLE IF NOT EXISTS transcript (
     PRIMARY KEY (conversation_id, seq)
 );
 CREATE INDEX IF NOT EXISTS transcript_prefix_hash ON transcript (prefix_hash);
--- The summary as it stood right after each compaction.
+-- The summary and core memory as they stood right after each compaction.
 CREATE TABLE IF NOT EXISTS snapshots (
     id INTEGER PRIMARY KEY,
     conversation_id TEXT NOT NULL REFERENCES conversations(id),
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     compacted_through INTEGER NOT NULL,
-    summary TEXT NOT NULL
+    summary TEXT NOT NULL,
+    core_memory TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS global_memory (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -54,8 +57,10 @@ _ADDED_COLUMNS = {
         "branch_point": "INTEGER",
         "summary": "TEXT NOT NULL DEFAULT ''",
         "compacted_through": "INTEGER NOT NULL DEFAULT 0",
+        "core_memory": "TEXT NOT NULL DEFAULT '[]'",
     },
     "transcript": {"prefix_hash": "TEXT"},
+    "snapshots": {"core_memory": "TEXT NOT NULL DEFAULT '[]'"},
 }
 
 
@@ -76,10 +81,11 @@ class BranchPoint:
 @dataclass(frozen=True)
 class CompactedView:
     """What compaction has made of a conversation: the summary the model sees instead of the
-    transcript's messages before `through` (after the system prompt)."""
+    transcript's messages before `through` (after the system prompt), and the core memory."""
 
     summary: str = ""
     through: int = 0
+    core_memory: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -94,20 +100,22 @@ class ConversationInfo:
     summary: str = ""
     # The transcript's messages before this index, after the system prompt, are in the summary.
     compacted_through: int = 0
+    core_memory: tuple[str, ...] = ()
 
     @property
     def view(self) -> CompactedView:
-        return CompactedView(self.summary, self.compacted_through)
+        return CompactedView(self.summary, self.compacted_through, self.core_memory)
 
 
 @dataclass(frozen=True)
 class Snapshot:
-    """The summary as it stood right after one compaction."""
+    """The summary and core memory as they stood right after one compaction."""
 
     id: int
     created_at: str
     compacted_through: int
     summary: str
+    core_memory: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -170,11 +178,14 @@ class Store:
     def _conversation_rows(self, where: str, params: tuple[Any, ...]) -> list[ConversationInfo]:
         rows = self._db.execute(
             "SELECT c.id, c.created_at, c.parent_id, c.branch_point,"
-            " (SELECT COUNT(*) FROM transcript t WHERE t.conversation_id = c.id), c.summary, c.compacted_through"
-            f" FROM conversations c {where} ORDER BY c.rowid",
+            " (SELECT COUNT(*) FROM transcript t WHERE t.conversation_id = c.id), c.summary, c.compacted_through,"
+            f" c.core_memory FROM conversations c {where} ORDER BY c.rowid",
             params,
         )
-        return [ConversationInfo(*row) for row in rows]
+        return [
+            ConversationInfo(id_, created_at, parent_id, branch_point, count, summary, through, _facts(facts))
+            for id_, created_at, parent_id, branch_point, count, summary, through, facts in rows
+        ]
 
     def prefix_matches(self, prefix_hashes: list[str]) -> list[PrefixMatch]:
         """For each conversation sharing a prefix with the history these hashes fingerprint
@@ -227,24 +238,31 @@ class Store:
         """Give the conversation this view and save a snapshot of it. Refused (False) if another
         compaction already replaced the view this one was computed from."""
         with self._db:
+            core_memory = json.dumps(view.core_memory, ensure_ascii=False)
             moved = self._db.execute(
-                "UPDATE conversations SET summary = ?, compacted_through = ? WHERE id = ? AND compacted_through = ?",
-                (view.summary, view.through, conversation_id, replacing.through),
+                "UPDATE conversations SET summary = ?, compacted_through = ?, core_memory = ?"
+                " WHERE id = ? AND compacted_through = ?",
+                (view.summary, view.through, core_memory, conversation_id, replacing.through),
             ).rowcount
             if moved:
                 self._db.execute(
-                    "INSERT INTO snapshots (conversation_id, compacted_through, summary) VALUES (?, ?, ?)",
-                    (conversation_id, view.through, view.summary),
+                    "INSERT INTO snapshots (conversation_id, compacted_through, summary, core_memory)"
+                    " VALUES (?, ?, ?, ?)",
+                    (conversation_id, view.through, view.summary, core_memory),
                 )
         return bool(moved)
 
     def snapshots(self, conversation_id: str) -> list[Snapshot]:
         """The conversation's snapshots, oldest first."""
         rows = self._db.execute(
-            "SELECT id, created_at, compacted_through, summary FROM snapshots WHERE conversation_id = ? ORDER BY id",
+            "SELECT id, created_at, compacted_through, summary, core_memory FROM snapshots"
+            " WHERE conversation_id = ? ORDER BY id",
             (conversation_id,),
         )
-        return [Snapshot(*row) for row in rows]
+        return [
+            Snapshot(id_, created_at, through, summary, _facts(facts))
+            for id_, created_at, through, summary, facts in rows
+        ]
 
     def global_memory(self) -> str:
         row = self._db.execute("SELECT text FROM global_memory WHERE id = 1").fetchone()
@@ -256,3 +274,7 @@ class Store:
                 "INSERT INTO global_memory (id, text) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET text = excluded.text",
                 (text,),
             )
+
+
+def _facts(stored: str) -> tuple[str, ...]:
+    return tuple(json.loads(stored))

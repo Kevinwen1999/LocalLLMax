@@ -2,68 +2,30 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
-from tests.conftest import MANAGED_CONFIG, make_proxy, upstreams
+from tests.compacting import (
+    SUMMARY,
+    answer,
+    converse,
+    fold_reply,
+    question,
+    snapshots,
+    thinking,
+    wait_for_background,
+)
+from tests.conftest import COMPACTING_CONFIG, make_proxy, upstreams
 from tests.conversations import SYSTEM, completion, conversation_details, conversation_of, send, transcript
 from tests.fakes import FakeLlamaServer
 
-# The fake engine counts one token per word: the system prompt line is 6 tokens, each turn 32
-# (a 10-word question, then a 10-word answer with 10 words of thinking). Four turns pass the
-# trigger; dropping the oldest two brings the prompt under the target.
-COMPACTING_CONFIG = MANAGED_CONFIG + """
-[managed]
-compaction_trigger_tokens = 120
-compaction_target_tokens = 80
-"""
-SUMMARY = "The user is designing the storage layer of a CLI."
-
-
-def question(k: int) -> dict[str, Any]:
-    return {"role": "user", "content": f"Question {k} asks about the storage layer of this tool?"}
-
-
-def answer(k: int) -> dict[str, Any]:
-    """The reply as the harness echoes it: without its thinking."""
-    return {"role": "assistant", "content": f"Answer {k} explains the storage layer of this tool clearly."}
-
-
-def thinking(k: int) -> str:
-    return f"Thinking {k} weighs the options for this storage layer here."
-
-
-def summary_reply(summary: str) -> dict[str, Any]:
-    return completion(json.dumps({"summary": summary}), "")
-
 
 @pytest.fixture
-async def proxy(tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer) -> AsyncIterator[httpx.AsyncClient]:
-    async with make_proxy(tmp_path, upstreams(engine, worker), config=COMPACTING_CONFIG) as client:
-        yield client
-
-
-async def converse(proxy: httpx.AsyncClient, engine: FakeLlamaServer, turns: range) -> str:
-    """Run turns `turns` of one conversation (each answered by the fake engine); its id."""
-    history: list[dict[str, Any]] = [SYSTEM]
-    conversation = None
-    for k in range(1, turns.stop):
-        history.append(question(k))
-        if k in turns:
-            engine.reply_json(completion(answer(k)["content"], thinking(k)))
-            conversation = conversation_of(await send(proxy, None, history))
-        history.append(answer(k))
-    assert conversation is not None
-    return conversation
-
-
-async def wait_for_background(proxy: httpx.AsyncClient) -> None:
-    assert (await proxy.post("/admin/background/wait")).status_code == 200
+def proxy(compacting: httpx.AsyncClient) -> httpx.AsyncClient:
+    return compacting
 
 
 def words(messages: list[dict[str, Any]]) -> int:
@@ -77,7 +39,7 @@ def words(messages: list[dict[str, Any]]) -> int:
 async def test_a_conversation_past_the_trigger_is_compacted_to_about_the_target(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
-    worker.reply_json(summary_reply(SUMMARY))
+    worker.reply_json(fold_reply(SUMMARY))
     conversation = await converse(proxy, engine, range(1, 5))
     await wait_for_background(proxy)
 
@@ -101,7 +63,7 @@ async def test_a_conversation_past_the_trigger_is_compacted_to_about_the_target(
 async def test_the_transcript_keeps_every_compacted_message_word_for_word(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
-    worker.reply_json(summary_reply(SUMMARY))
+    worker.reply_json(fold_reply(SUMMARY))
     conversation = await converse(proxy, engine, range(1, 5))
     await wait_for_background(proxy)
 
@@ -116,13 +78,13 @@ async def test_the_transcript_keeps_every_compacted_message_word_for_word(
 async def test_the_summarizer_gets_the_removed_turns_without_their_thinking_as_structured_output(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
-    worker.reply_json(summary_reply(SUMMARY))
+    worker.reply_json(fold_reply(SUMMARY))
     await converse(proxy, engine, range(1, 5))
     await wait_for_background(proxy)
 
     [request] = worker.requests
     assert request["response_format"]["type"] == "json_schema"
-    assert request["response_format"]["json_schema"]["schema"]["required"] == ["summary"]
+    assert request["response_format"]["json_schema"]["schema"]["required"] == ["summary", "changes"]
     folded = request["messages"][-1]["content"]
     assert question(1)["content"] in folded and answer(2)["content"] in folded
     assert question(3)["content"] not in folded
@@ -132,16 +94,14 @@ async def test_the_summarizer_gets_the_removed_turns_without_their_thinking_as_s
 async def test_each_compaction_saves_a_snapshot_and_the_next_one_builds_on_the_summary(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
-    worker.reply_json(summary_reply(SUMMARY))
-    worker.reply_json(summary_reply(SUMMARY + " It uses SQLite with two tables."))
+    worker.reply_json(fold_reply(SUMMARY))
+    worker.reply_json(fold_reply(SUMMARY + " It uses SQLite with two tables."))
     conversation = await converse(proxy, engine, range(1, 5))
     await wait_for_background(proxy)
     await converse(proxy, engine, range(5, 7))
     await wait_for_background(proxy)
 
-    snapshots = (await proxy.get(f"/admin/conversations/{conversation}/snapshots")).json()["snapshots"]
-
-    assert [(s["compacted_through"], s["summary"]) for s in snapshots] == [
+    assert [(s["compacted_through"], s["summary"]) for s in await snapshots(proxy, conversation)] == [
         (5, SUMMARY),
         # The first summary now takes room too, so three more turns fold to reach the target.
         (11, SUMMARY + " It uses SQLite with two tables."),
@@ -152,7 +112,7 @@ async def test_each_compaction_saves_a_snapshot_and_the_next_one_builds_on_the_s
 async def test_between_compactions_each_prompt_extends_the_previous_one_exactly(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
-    worker.reply_json(summary_reply(SUMMARY))
+    worker.reply_json(fold_reply(SUMMARY))
     await converse(proxy, engine, range(1, 5))
     await wait_for_background(proxy)
     await converse(proxy, engine, range(5, 7))
@@ -168,7 +128,7 @@ async def test_between_compactions_each_prompt_extends_the_previous_one_exactly(
 async def test_compaction_runs_after_the_reply_and_the_harness_never_waits_for_it(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
-    worker.reply_json(summary_reply(SUMMARY), delay=0.5)
+    worker.reply_json(fold_reply(SUMMARY), delay=0.5)
 
     conversation = await converse(proxy, engine, range(1, 5))
 
@@ -195,7 +155,7 @@ async def test_a_summary_the_worker_cannot_write_leaves_the_conversation_as_it_w
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
     worker.reply_json(completion("not json", ""))
-    worker.reply_json(summary_reply(SUMMARY))
+    worker.reply_json(fold_reply(SUMMARY))
     conversation = await converse(proxy, engine, range(1, 5))
     await wait_for_background(proxy)
     unchanged = await conversation_details(proxy, conversation)
@@ -233,7 +193,7 @@ def step_reply(k: int) -> dict[str, Any]:
 async def test_a_long_agent_turn_is_compacted_between_steps_keeping_its_request_in_view(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
-    worker.reply_json(summary_reply(SUMMARY))
+    worker.reply_json(fold_reply(SUMMARY))
     # One user request, then tool step after tool step: there is no later user message to cut at.
     history: list[dict[str, Any]] = [SYSTEM, question(1)]
     for k in range(1, 6):
@@ -256,7 +216,7 @@ async def test_a_long_agent_turn_is_compacted_between_steps_keeping_its_request_
 async def test_tool_definitions_count_towards_the_trigger(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
-    worker.reply_json(summary_reply(SUMMARY))
+    worker.reply_json(fold_reply(SUMMARY))
     tools = [{"type": "function", "function": {"name": "read_file", "description": "word " * 80, "parameters": {}}}]
     history: list[dict[str, Any]] = [SYSTEM]
     conversation = None
@@ -275,8 +235,8 @@ async def test_tool_definitions_count_towards_the_trigger(
 async def test_removed_messages_too_long_for_one_pass_are_folded_in_several(
     tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
-    worker.reply_json(summary_reply("First pass."))
-    worker.reply_json(summary_reply(SUMMARY))
+    worker.reply_json(fold_reply("First pass."))
+    worker.reply_json(fold_reply(SUMMARY))
     config = COMPACTING_CONFIG + "compaction_fold_chars = 150\n"
     async with make_proxy(tmp_path, upstreams(engine, worker), config=config) as proxy:
         conversation = await converse(proxy, engine, range(1, 5))
@@ -293,11 +253,10 @@ async def test_removed_messages_too_long_for_one_pass_are_folded_in_several(
 async def test_a_turn_recorded_during_a_compaction_is_checked_again_after_it(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
-    worker.reply_json(summary_reply(SUMMARY), delay=0.3)
-    worker.reply_json(summary_reply(SUMMARY + " Later."))
+    worker.reply_json(fold_reply(SUMMARY), delay=0.3)
+    worker.reply_json(fold_reply(SUMMARY + " Later."))
 
     conversation = await converse(proxy, engine, range(1, 7))  # turns 5 and 6 arrive mid-compaction
     await wait_for_background(proxy)
 
-    snapshots = (await proxy.get(f"/admin/conversations/{conversation}/snapshots")).json()["snapshots"]
-    assert [s["summary"] for s in snapshots] == [SUMMARY, SUMMARY + " Later."]
+    assert [s["summary"] for s in await snapshots(proxy, conversation)] == [SUMMARY, SUMMARY + " Later."]

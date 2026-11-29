@@ -6,10 +6,10 @@ messages are the longest prefix of the history. A history that matches a convers
 some message and then differs (an edited or regenerated message) starts a branch there.
 
 The prompt is then built from the transcript, in the append-only layout of ADR 0002: the
-system prompt, then the global memory and the conversation's summary, then every turn still
-in view with its thinking exactly as generated, then the new messages. Compaction (see
-compaction.py) is the only thing that moves where the turns in view start. (Core memory has a
-reserved place between the global memory and the summary; it arrives in a later ticket.)
+system prompt, then the global memory, the conversation's core memory and its summary, then
+every turn still in view with its thinking exactly as generated, then the new messages.
+Compaction (see compaction.py) is the only thing that changes the core memory and summary or
+moves where the turns in view start.
 """
 
 from __future__ import annotations
@@ -167,16 +167,17 @@ def _chain(previous: str, message: dict[str, Any]) -> str:
 
 
 GLOBAL_MEMORY_HEADER = "## About the user"
+CORE_MEMORY_HEADER = "## Facts from this conversation"
 SUMMARY_HEADER = "## Earlier in this conversation"
 
 
 def model_view(
     stored: list[dict[str, Any]], *, global_memory: str, view: CompactedView = CompactedView()
 ) -> list[dict[str, Any]]:
-    """What the model sees of a stored conversation: its system prompt, then the global memory
-    and the summary, then the messages from `view.through` on (the ones before it are in the
-    summary). Everything up to the turns changes only when the global memory is edited or the
-    conversation is compacted.
+    """What the model sees of a stored conversation: its system prompt, then the global memory,
+    the core memory and the summary, then the messages from `view.through` on (the ones before
+    it are in the summary). Everything up to the turns changes only when the global memory is
+    edited or the conversation is compacted.
 
     Compaction can cut inside a long agent turn (one user request, many tool steps). The
     request that opened that turn then stays in view, pinned before the steps that remain:
@@ -188,9 +189,14 @@ def model_view(
         opened = [i for i in range(head, start) if stored[i].get("role") == "user"]
         pinned = [stored[opened[-1]]] if opened else []
     in_view = [*stored[:head], *pinned, *stored[start:]]
+    facts = "\n".join(f"- {fact}" for fact in view.core_memory)
     blocks = [
         f"{header}\n\n{text.strip()}"
-        for header, text in ((GLOBAL_MEMORY_HEADER, global_memory), (SUMMARY_HEADER, view.summary))
+        for header, text in (
+            (GLOBAL_MEMORY_HEADER, global_memory),
+            (CORE_MEMORY_HEADER, facts),
+            (SUMMARY_HEADER, view.summary),
+        )
         if text.strip()
     ]
     return _with_system_blocks(in_view, "\n\n".join(blocks))

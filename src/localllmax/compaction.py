@@ -3,8 +3,10 @@
 After each recorded turn, a background job counts the conversation's next prompt exactly. Past
 the trigger, it removes the oldest messages from the model's view until the prompt is about the
 target, has the worker model fold them (without their thinking) into the conversation's
-summary, and saves a snapshot. The transcript keeps every message word for word; only the point
-where the model's view starts moves. The new layout takes effect from the next request, which
+summary and core memory, and saves a snapshot. For each durable fact in the removed messages,
+the worker decides whether to add it to core memory, update the fact it changes, or delete one
+it retracts. The transcript keeps every message word for word; only the point where the
+model's view starts moves. The new layout takes effect from the next request, which
 pays one full reprocess (ADR 0002). The harness never waits on any of this.
 """
 
@@ -12,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -23,25 +26,53 @@ from localllmax.tokens import count_prompt_tokens
 
 log = logging.getLogger("localllmax.compaction")
 
-SUMMARY_SCHEMA: dict[str, Any] = {
+# One change to the core memory. Flat, with every field present, so a small model fills it in
+# reliably: `id` is 0 for an add, and `fact` is empty for a delete.
+CHANGE_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "properties": {"summary": {"type": "string"}},
-    "required": ["summary"],
+    "properties": {
+        "action": {"type": "string", "enum": ["add", "update", "delete"]},
+        "id": {"type": "integer"},
+        "fact": {"type": "string"},
+    },
+    "required": ["action", "id", "fact"],
+    "additionalProperties": False,
+}
+FOLD_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"summary": {"type": "string"}, "changes": {"type": "array", "items": CHANGE_SCHEMA}},
+    "required": ["summary", "changes"],
     "additionalProperties": False,
 }
 
-SUMMARIZER_INSTRUCTIONS = """You maintain the running summary of a long conversation between a user and an AI assistant. \
-The oldest messages are leaving the assistant's view; your summary is all it will keep of them.
+FOLD_INSTRUCTIONS = """You maintain the memory of a long conversation between a user and an AI assistant. The \
+oldest messages are leaving the assistant's view; the summary and core memory you keep are all it \
+will have of them. You are given the summary so far, the core memory so far (numbered facts), and \
+the messages to fold in. Return two things.
 
-Fold the messages you are given into the summary so far and return the new summary. Keep what \
-the assistant will need later: the user's goals and requirements, decisions made and why, facts \
-established, names, file paths, commands and code identifiers, and anything still open or \
-promised. Where the messages change an earlier fact or decision, keep only the new one. Drop \
-pleasantries and anything superseded. Write compact prose or bullet points, at most about 400 words."""
+summary: the summary so far with the messages folded in. Keep what the assistant will need later: \
+the user's goals and requirements, decisions made and why, facts established, names, file paths, \
+commands and code identifiers, and anything still open or promised. Where the messages change an \
+earlier fact or decision, keep only the new one. Drop pleasantries and anything superseded. Write \
+compact prose or bullet points, at most about 400 words.
+
+changes: your changes to the core memory, the short list of durable facts the assistant must never \
+forget: names, decisions, constraints and the user's preferences, each in one short sentence. Code \
+details such as function names and signatures belong in the summary, not in core memory. For each \
+such fact in the messages, decide one change:
+- add: core memory doesn't have it yet. {"action": "add", "id": 0, "fact": "<the fact>"}
+- update: it changes a numbered fact, because the user changed their mind or things moved on. \
+{"action": "update", "id": <its number>, "fact": "<the fact as it now stands>"}. Never add a fact \
+that contradicts one already in core memory: update that one instead.
+- delete: the user retracted a numbered fact, or it no longer holds. \
+{"action": "delete", "id": <its number>, "fact": ""}
+Give each numbered fact at most one change: to change a fact, update it; don't delete it as well. \
+Leave out facts core memory already has and passing details. Return no changes if nothing durable \
+changed. Keep core memory to at most about 20 facts."""
 
 # Tool results can be huge; the summary needs their gist, not every byte.
 MAX_CHARS_PER_MESSAGE = 4000
-SUMMARY_MAX_TOKENS = 1500
+FOLD_MAX_TOKENS = 2000
 # A summary that takes longer than this has failed; the next turn tries again.
 WORKER_TIMEOUT_SECONDS = 300.0
 
@@ -89,10 +120,10 @@ class Compactor:
         through = cuts[low]
         removed = stored[cuts[0]:through]
 
-        summary = await self._fold(current.summary, removed)
-        if summary is None:
+        folded = await self._fold(current, removed)
+        if folded is None:
             return
-        if self._store.compact(conversation_id, CompactedView(summary, through), replacing=current):
+        if self._store.compact(conversation_id, replace(folded, through=through), replacing=current):
             log.info(
                 "compacted conversation %s: %d messages folded into the summary; prompt was %d tokens",
                 conversation_id,
@@ -100,44 +131,78 @@ class Compactor:
                 before,
             )
 
-    async def _fold(self, summary: str, removed: list[dict[str, Any]]) -> str | None:
-        """The summary with the removed messages folded in, in as many passes as the worker's
-        context needs; None if the worker couldn't write one."""
+    async def _fold(self, view: CompactedView, removed: list[dict[str, Any]]) -> CompactedView | None:
+        """The summary and core memory with the removed messages folded in, in as many passes
+        as the worker's context needs; None if the worker couldn't fold one of them."""
         for chunk in _chunks(_as_text(removed), self._settings.compaction_fold_chars):
-            folded = await self._summarize(summary, chunk)
+            folded = await self._fold_pass(view, chunk)
             if folded is None:
                 return None
-            summary = folded
-        return summary
+            view = folded
+        return view
 
-    async def _summarize(self, summary: str, messages_text: str) -> str | None:
+    async def _fold_pass(self, view: CompactedView, messages_text: str) -> CompactedView | None:
+        facts = "\n".join(f"{number}. {fact}" for number, fact in enumerate(view.core_memory, start=1))
         request = {
             "messages": [
-                {"role": "system", "content": SUMMARIZER_INSTRUCTIONS},
+                {"role": "system", "content": FOLD_INSTRUCTIONS},
                 {
                     "role": "user",
-                    "content": f"Summary so far:\n{summary.strip() or '(none yet)'}\n\n"
+                    "content": f"Summary so far:\n{view.summary.strip() or '(none yet)'}\n\n"
+                    f"Core memory so far:\n{facts or '(none yet)'}\n\n"
                     f"Messages to fold in:\n{messages_text}",
                 },
             ],
-            "response_format": {"type": "json_schema", "json_schema": {"name": "summary", "schema": SUMMARY_SCHEMA}},
+            "response_format": {"type": "json_schema", "json_schema": {"name": "fold", "schema": FOLD_SCHEMA}},
             "chat_template_kwargs": {"enable_thinking": False},
             "temperature": 0.3,
-            "max_tokens": SUMMARY_MAX_TOKENS,
+            "max_tokens": FOLD_MAX_TOKENS,
         }
         try:
             reply = await self._client.post(
                 f"{self._worker_url}/v1/chat/completions", json=request, timeout=WORKER_TIMEOUT_SECONDS
             )
             reply.raise_for_status()
-            new_summary = json.loads(reply.json()["choices"][0]["message"]["content"])["summary"]
+            folded = json.loads(reply.json()["choices"][0]["message"]["content"])
+            summary, changes = folded["summary"], folded["changes"]
         except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
-            log.warning("the worker could not write a summary; compaction skipped until the next turn: %r", exc)
+            log.warning("the worker could not fold the messages; compaction skipped until the next turn: %r", exc)
             return None
-        if not isinstance(new_summary, str) or not new_summary.strip():
+        if not isinstance(summary, str) or not summary.strip() or not isinstance(changes, list):
             log.warning("the worker returned an empty summary; compaction skipped until the next turn")
             return None
-        return new_summary.strip()
+        return replace(view, summary=summary.strip(), core_memory=apply_changes(view.core_memory, changes))
+
+
+def apply_changes(facts: tuple[str, ...], changes: list[Any]) -> tuple[str, ...]:
+    """Core memory after the worker's changes. Updates and deletes name facts by their number
+    in `facts`; new facts go at the end. A small worker model is sloppy with these, so the
+    changes are read for what they mean rather than applied in order: a fact both deleted and
+    updated is replaced, an update naming no such fact adds it (rather than losing it), and a
+    delete naming no such fact is ignored."""
+    numbers = range(1, len(facts) + 1)
+    updated: dict[int, str] = {}
+    deleted: set[int] = set()
+    added: list[str] = []
+    for change in changes:
+        fields = change if isinstance(change, dict) else {}
+        action, fact = fields.get("action"), str(fields.get("fact") or "").strip()
+        named = fields.get("id")
+        number = named if isinstance(named, int) else 0
+        if action == "add" and fact:
+            added.append(fact)
+        elif action == "update" and fact:
+            if number in numbers:
+                updated[number] = fact
+            else:
+                added.append(fact)
+        elif action == "delete" and number in numbers:
+            deleted.add(number)
+        else:
+            log.warning("ignoring a core memory change the worker got wrong: %r", change)
+    kept = [updated.get(n, fact) for n, fact in enumerate(facts, start=1) if n in updated or n not in deleted]
+    # A fact the core memory already has isn't added twice.
+    return tuple(dict.fromkeys([*kept, *added]))
 
 
 def cut_points(stored: list[dict[str, Any]], through: int) -> list[int]:
