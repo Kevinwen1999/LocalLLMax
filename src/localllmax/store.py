@@ -74,6 +74,15 @@ class BranchPoint:
 
 
 @dataclass(frozen=True)
+class CompactedView:
+    """What compaction has made of a conversation: the summary the model sees instead of the
+    transcript's messages before `through` (after the system prompt)."""
+
+    summary: str = ""
+    through: int = 0
+
+
+@dataclass(frozen=True)
 class ConversationInfo:
     """What the admin API shows about a conversation; a branch names its parent and branch point."""
 
@@ -86,11 +95,16 @@ class ConversationInfo:
     # The transcript's messages before this index, after the system prompt, are in the summary.
     compacted_through: int = 0
 
+    @property
+    def view(self) -> CompactedView:
+        return CompactedView(self.summary, self.compacted_through)
+
 
 @dataclass(frozen=True)
 class Snapshot:
     """The summary as it stood right after one compaction."""
 
+    id: int
     created_at: str
     compacted_through: int
     summary: str
@@ -209,25 +223,25 @@ class Store:
                 ],
             )
 
-    def compact(self, conversation_id: str, *, was_through: int, through: int, summary: str) -> bool:
-        """Move the conversation's view to start at `through`, with this summary, and save a
-        snapshot of it. Refused (False) if another compaction moved it from `was_through` first."""
+    def compact(self, conversation_id: str, view: CompactedView, *, replacing: CompactedView) -> bool:
+        """Give the conversation this view and save a snapshot of it. Refused (False) if another
+        compaction already replaced the view this one was computed from."""
         with self._db:
             moved = self._db.execute(
                 "UPDATE conversations SET summary = ?, compacted_through = ? WHERE id = ? AND compacted_through = ?",
-                (summary, through, conversation_id, was_through),
+                (view.summary, view.through, conversation_id, replacing.through),
             ).rowcount
             if moved:
                 self._db.execute(
                     "INSERT INTO snapshots (conversation_id, compacted_through, summary) VALUES (?, ?, ?)",
-                    (conversation_id, through, summary),
+                    (conversation_id, view.through, view.summary),
                 )
         return bool(moved)
 
     def snapshots(self, conversation_id: str) -> list[Snapshot]:
         """The conversation's snapshots, oldest first."""
         rows = self._db.execute(
-            "SELECT created_at, compacted_through, summary FROM snapshots WHERE conversation_id = ? ORDER BY id",
+            "SELECT id, created_at, compacted_through, summary FROM snapshots WHERE conversation_id = ? ORDER BY id",
             (conversation_id,),
         )
         return [Snapshot(*row) for row in rows]

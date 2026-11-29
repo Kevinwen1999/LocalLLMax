@@ -20,7 +20,7 @@ import uuid
 from typing import Any
 
 from localllmax.replies import first_choice
-from localllmax.store import BranchPoint, ConversationInfo, PrefixMatch, Store, TranscriptRow
+from localllmax.store import BranchPoint, CompactedView, ConversationInfo, PrefixMatch, Store, TranscriptRow
 
 
 class ConversationMismatch(ValueError):
@@ -94,7 +94,7 @@ def plan_turn(store: Store, messages: list[dict[str, Any]], conversation_id: str
                 f"The messages don't continue conversation {conversation_id!r}: its {len(stored)} stored "
                 "messages must be a prefix of them, followed by at least one new message."
             )
-        return _turn(store, conversation_id, stored, messages, hashes, store.conversation(conversation_id))
+        return _turn(store, conversation_id, stored, messages, hashes, info=store.conversation(conversation_id))
 
     matches = store.prefix_matches(hashes)
     if repeated := next((m for m in matches if m.shared == m.length == len(messages)), None):
@@ -106,15 +106,16 @@ def plan_turn(store: Store, messages: list[dict[str, Any]], conversation_id: str
     if continued is not None:
         info = store.conversation(continued.conversation_id)
         stored = store.transcript(continued.conversation_id) or []
-        return _turn(store, continued.conversation_id, stored, messages, hashes, info)
+        return _turn(store, continued.conversation_id, stored, messages, hashes, info=info)
     # Sharing only a system prompt doesn't make a branch: unrelated conversations often share one.
     diverged = _longest([m for m in matches if m.branches_after(system_prompt_length(messages))])
     new_id = f"c-{uuid.uuid4().hex[:16]}"
     if diverged is None:
-        return _turn(store, new_id, [], messages, hashes, None)
+        return _turn(store, new_id, [], messages, hashes)
     shared = (store.transcript(diverged.conversation_id) or [])[: diverged.shared]
     branch_of = BranchPoint(diverged.conversation_id, diverged.shared)
-    return _turn(store, new_id, shared, messages, hashes, None, branch_of=branch_of)
+    # The branch starts with no summary; starting from the parent's snapshot is ticket #11.
+    return _turn(store, new_id, shared, messages, hashes, branch_of=branch_of)
 
 
 def _turn(
@@ -123,17 +124,14 @@ def _turn(
     stored: list[dict[str, Any]],
     messages: list[dict[str, Any]],
     hashes: list[str],
-    info: ConversationInfo | None,
     *,
+    info: ConversationInfo | None = None,
     branch_of: BranchPoint | None = None,
 ) -> ManagedTurn:
     new = [TranscriptRow(m, h) for m, h in zip(messages[len(stored):], hashes[len(stored):])]
     # The stored copies, not the harness's: they keep each reply's thinking word for word.
     prompt = model_view(
-        [*stored, *(m for m, _ in new)],
-        global_memory=store.global_memory(),
-        summary=info.summary if info else "",
-        compacted_through=info.compacted_through if info else 0,
+        [*stored, *(m for m, _ in new)], global_memory=store.global_memory(), view=info.view if info else CompactedView()
     )
     return ManagedTurn(store, conversation_id, prompt, new, hashes[-1] if hashes else "", branch_of=branch_of)
 
@@ -173,17 +171,26 @@ SUMMARY_HEADER = "## Earlier in this conversation"
 
 
 def model_view(
-    stored: list[dict[str, Any]], *, global_memory: str, summary: str = "", compacted_through: int = 0
+    stored: list[dict[str, Any]], *, global_memory: str, view: CompactedView = CompactedView()
 ) -> list[dict[str, Any]]:
     """What the model sees of a stored conversation: its system prompt, then the global memory
-    and the summary, then the messages from `compacted_through` on (the ones before it are in
-    the summary). Everything up to the turns changes only when the global memory is edited or
-    the conversation is compacted."""
+    and the summary, then the messages from `view.through` on (the ones before it are in the
+    summary). Everything up to the turns changes only when the global memory is edited or the
+    conversation is compacted.
+
+    Compaction can cut inside a long agent turn (one user request, many tool steps). The
+    request that opened that turn then stays in view, pinned before the steps that remain:
+    the model still needs it, and the chat template needs a user message to anchor them."""
     head = system_prompt_length(stored)
-    in_view = [*stored[:head], *stored[max(head, compacted_through):]]
+    start = max(head, view.through)
+    pinned: list[dict[str, Any]] = []
+    if start < len(stored) and stored[start].get("role") != "user":
+        opened = [i for i in range(head, start) if stored[i].get("role") == "user"]
+        pinned = [stored[opened[-1]]] if opened else []
+    in_view = [*stored[:head], *pinned, *stored[start:]]
     blocks = [
         f"{header}\n\n{text.strip()}"
-        for header, text in ((GLOBAL_MEMORY_HEADER, global_memory), (SUMMARY_HEADER, summary))
+        for header, text in ((GLOBAL_MEMORY_HEADER, global_memory), (SUMMARY_HEADER, view.summary))
         if text.strip()
     ]
     return _with_system_blocks(in_view, "\n\n".join(blocks))
@@ -228,6 +235,15 @@ def _parsed(arguments: Any) -> Any:
         except ValueError:
             return arguments.strip()
     return arguments
+
+
+def message_text(content: Any) -> str:
+    """A message's content as plain text: its text parts only (never thinking blocks)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return ""
 
 
 def _text(content: Any) -> str:

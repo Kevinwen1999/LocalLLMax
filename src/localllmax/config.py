@@ -75,6 +75,9 @@ class ManagedSettings:
     compaction_target_tokens: int = 16384
     # The upstream (the worker model) that writes the summaries.
     compaction_upstream: str = "worker"
+    # How much transcript text the worker folds into the summary in one pass; more takes several
+    # passes. 24,000 characters (about 6K tokens) leaves room in the worker's 16K context.
+    compaction_fold_chars: int = 24000
 
 
 @dataclass(frozen=True)

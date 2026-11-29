@@ -20,16 +20,20 @@ from localllmax.admin import admin_routes
 from localllmax.apis import ANTHROPIC_MESSAGES, CHAT_COMPLETIONS, Api
 from localllmax.config import Config
 from localllmax.governor import InvalidRequest, ThinkingWatcher
-from localllmax.compaction import BackgroundJobs, Compactor
+from localllmax.background import BackgroundJobs
+from localllmax.compaction import Compactor
 from localllmax.managed import ConversationMismatch, ManagedTurn, plan_turn
 from localllmax.sse import SseDecoder
 from localllmax.store import Store
+from localllmax.tokens import RENDERING_FIELDS
 from localllmax.usage import UsageWatcher
 
 log = logging.getLogger("localllmax.proxy")
 
 # How a harness names the managed conversation a request belongs to.
 CONVERSATION_HEADER = "X-Conversation-Id"
+# How long a shutdown waits for compactions in progress before cancelling them.
+SHUTDOWN_GRACE_SECONDS = 30.0
 
 
 def upstream_unavailable(api: Api, url: str, exc: httpx.TransportError) -> JSONResponse:
@@ -84,7 +88,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
     store = Store(config.store_path)
     jobs = BackgroundJobs()
     worker = config.upstreams.get(config.managed.compaction_upstream)
-    compactor = Compactor(store, client, config.managed, worker.url if worker else "")
+    compactor = Compactor(store, client, config.managed, worker.url if worker else None)
     # One generation at a time: the main server has a single slot shared by every harness.
     generation_slot = asyncio.Lock()
 
@@ -99,12 +103,14 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             }
         )
 
-    def recorded(turn: ManagedTurn, upstream_url: str) -> None:
+    def schedule_compaction(turn: ManagedTurn, upstream_url: str, body: dict[str, Any]) -> None:
         """After a turn is recorded: compact its conversation if it has grown past the trigger,
-        in the background, so the harness never waits on it."""
+        in the background, so the harness never waits on it. The request's tools and template
+        settings come along, since they count towards the prompt too."""
+        rendering = {k: body[k] for k in RENDERING_FIELDS if k in body}
         jobs.schedule(
             f"compact:{turn.conversation_id}",
-            lambda: compactor.compact_if_needed(turn.conversation_id, upstream_url),
+            lambda: compactor.compact_if_needed(turn.conversation_id, upstream_url, rendering),
         )
 
     async def generate(api: Api, request: Request) -> Response:
@@ -169,7 +175,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             try:
                 reply = await client.send(upstream_request)
                 if reply.status_code == 200 and turn is not None and turn.record_whole(reply.json()):
-                    recorded(turn, upstream_url)
+                    schedule_compaction(turn, upstream_url, upstream_body)
             except httpx.TransportError as exc:
                 return upstream_unavailable(api, upstream_url, exc)
             finally:
@@ -230,7 +236,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                     yield data
                 usage.log()
                 if turn is not None and turn.record_streamed():
-                    recorded(turn, upstream_url)
+                    schedule_compaction(turn, upstream_url, upstream_body)
             finally:
                 await reply.aclose()
                 hold.release()
@@ -249,7 +255,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         yield
-        await jobs.wait()
+        await jobs.close(timeout=SHUTDOWN_GRACE_SECONDS)
         await client.aclose()
         store.close()
 

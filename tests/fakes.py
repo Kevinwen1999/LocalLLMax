@@ -59,9 +59,11 @@ class FakeLlamaServer:
         )
 
     async def _apply_template(self, request: Request) -> Response:
-        """A stand-in chat template: each message as its role, text and reasoning on one line."""
-        lines = []
-        for message in (await request.json())["messages"]:
+        """A stand-in chat template: the tools on one line, then each message as its role, text and
+        reasoning on one line."""
+        body = await request.json()
+        lines = [f"<tools> {json.dumps(body['tools'])}"] if body.get("tools") else []
+        for message in body["messages"]:
             content = message.get("content")
             text = content if isinstance(content, str) else json.dumps(content) if content else ""
             lines.append(f"<{message['role']}> {text} {message.get('reasoning_content', '')}")

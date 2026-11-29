@@ -10,8 +10,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from localllmax.compaction import BackgroundJobs
+from localllmax.background import BackgroundJobs
 from localllmax.store import Store
+
+
+def _no_conversation(conversation_id: str) -> JSONResponse:
+    return JSONResponse({"error": f"No conversation {conversation_id!r}."}, status_code=404)
 
 
 def admin_routes(store: Store, jobs: BackgroundJobs) -> list[Route]:
@@ -35,26 +39,26 @@ def admin_routes(store: Store, jobs: BackgroundJobs) -> list[Route]:
         conversation_id = request.path_params["conversation_id"]
         info = store.conversation(conversation_id)
         if info is None:
-            return JSONResponse({"error": f"No conversation {conversation_id!r}."}, status_code=404)
+            return _no_conversation(conversation_id)
         return JSONResponse(asdict(info))
 
     async def get_snapshots(request: Request) -> JSONResponse:
         conversation_id = request.path_params["conversation_id"]
         if store.conversation(conversation_id) is None:
-            return JSONResponse({"error": f"No conversation {conversation_id!r}."}, status_code=404)
+            return _no_conversation(conversation_id)
         return JSONResponse({"snapshots": [asdict(s) for s in store.snapshots(conversation_id)]})
 
     async def wait_for_background(request: Request) -> JSONResponse:
         """Returns once background work (compaction) has finished, so tests and evals can wait
         on it instead of sleeping."""
         await jobs.wait()
-        return JSONResponse({"pending": 0})
+        return JSONResponse({"idle": True})
 
     async def get_transcript(request: Request) -> JSONResponse:
         conversation_id = request.path_params["conversation_id"]
         messages = store.transcript(conversation_id)
         if messages is None:
-            return JSONResponse({"error": f"No conversation {conversation_id!r}."}, status_code=404)
+            return _no_conversation(conversation_id)
         return JSONResponse({"conversation_id": conversation_id, "messages": messages})
 
     return [

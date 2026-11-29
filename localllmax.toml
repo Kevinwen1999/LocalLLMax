@@ -70,6 +70,8 @@ path = "data/localllmax.db"
 compaction_trigger_tokens = 24576
 compaction_target_tokens = 16384
 compaction_upstream = "worker"
+# Transcript text the worker folds in one pass (it has a 16K context); more takes several passes.
+compaction_fold_chars = 24000
 
 # Thinking levels: reasoning budget in tokens ("off" disables thinking). A harness picks a
 # level with `reasoning_effort` (none/minimal -> off, low, medium, high/xhigh -> high).
