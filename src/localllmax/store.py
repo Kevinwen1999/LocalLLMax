@@ -117,6 +117,10 @@ class Snapshot:
     summary: str
     core_memory: tuple[str, ...] = ()
 
+    @property
+    def view(self) -> CompactedView:
+        return CompactedView(self.summary, self.compacted_through, self.core_memory)
+
 
 @dataclass(frozen=True)
 class PrefixMatch:
@@ -212,17 +216,33 @@ class Store:
         branch_of: BranchPoint | None = None,
     ) -> None:
         """Add rows to the end of a conversation's transcript, creating the conversation if
-        needed. A new branch's transcript starts with its parent's shared messages."""
+        needed. A new branch starts with its parent's shared messages and the parent's
+        snapshots of them, and from the latest of those snapshots (see branch_view)."""
+        view = self.branch_view(branch_of) if branch_of is not None else CompactedView()
         with self._db:
             created = self._db.execute(
-                "INSERT OR IGNORE INTO conversations (id, parent_id, branch_point) VALUES (?, ?, ?)",
-                (conversation_id, branch_of and branch_of.parent_id, branch_of and branch_of.shared),
+                "INSERT OR IGNORE INTO conversations"
+                " (id, parent_id, branch_point, summary, compacted_through, core_memory) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    conversation_id,
+                    branch_of and branch_of.parent_id,
+                    branch_of and branch_of.shared,
+                    view.summary,
+                    view.through,
+                    json.dumps(view.core_memory, ensure_ascii=False),
+                ),
             ).rowcount
             if created and branch_of is not None:
                 self._db.execute(
                     "INSERT INTO transcript (conversation_id, seq, message, prefix_hash)"
                     " SELECT ?, seq, message, prefix_hash FROM transcript"
                     " WHERE conversation_id = ? AND seq < ? ORDER BY seq",
+                    (conversation_id, branch_of.parent_id, branch_of.shared),
+                )
+                self._db.execute(
+                    "INSERT INTO snapshots (conversation_id, created_at, compacted_through, summary, core_memory)"
+                    " SELECT ?, created_at, compacted_through, summary, core_memory FROM snapshots"
+                    " WHERE conversation_id = ? AND compacted_through <= ? ORDER BY id",
                     (conversation_id, branch_of.parent_id, branch_of.shared),
                 )
             (start,) = self._db.execute(
@@ -253,6 +273,13 @@ class Store:
                     (conversation_id, view.through, view.summary, core_memory),
                 )
         return bool(moved)
+
+    def branch_view(self, branch_of: BranchPoint) -> CompactedView:
+        """What a branch starts from: its parent's latest snapshot at or before the branch
+        point, whose summary and core memory come only from messages the branch shares. With no
+        such snapshot, the branch starts uncompacted."""
+        taken = [s for s in self.snapshots(branch_of.parent_id) if s.compacted_through <= branch_of.shared]
+        return taken[-1].view if taken else CompactedView()
 
     def snapshots(self, conversation_id: str) -> list[Snapshot]:
         """The conversation's snapshots, oldest first."""

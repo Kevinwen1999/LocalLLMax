@@ -84,6 +84,10 @@ durable facts (names, decisions, constraints, preferences) from the turns it fol
 facts, updates a fact the conversation has changed and deletes one it retracted. Core memory
 sits in the system prompt between the global memory and the summary.
 
+A branch of a compacted conversation starts from the parent's latest snapshot at or before the
+branch point, so it never inherits facts or summary from turns it doesn't share, and it
+compacts forward from there on its own.
+
 ## Test
 
 ```powershell

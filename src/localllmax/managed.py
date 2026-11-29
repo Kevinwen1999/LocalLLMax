@@ -20,7 +20,7 @@ import uuid
 from typing import Any
 
 from localllmax.replies import first_choice
-from localllmax.store import BranchPoint, CompactedView, ConversationInfo, PrefixMatch, Store, TranscriptRow
+from localllmax.store import BranchPoint, CompactedView, PrefixMatch, Store, TranscriptRow
 
 
 class ConversationMismatch(ValueError):
@@ -94,7 +94,7 @@ def plan_turn(store: Store, messages: list[dict[str, Any]], conversation_id: str
                 f"The messages don't continue conversation {conversation_id!r}: its {len(stored)} stored "
                 "messages must be a prefix of them, followed by at least one new message."
             )
-        return _turn(store, conversation_id, stored, messages, hashes, info=store.conversation(conversation_id))
+        return _turn(store, conversation_id, stored, messages, hashes, view=_view_of(store, conversation_id))
 
     matches = store.prefix_matches(hashes)
     if repeated := next((m for m in matches if m.shared == m.length == len(messages)), None):
@@ -104,9 +104,9 @@ def plan_turn(store: Store, messages: list[dict[str, Any]], conversation_id: str
         )
     continued = _longest([m for m in matches if m.continued_by(len(messages))])
     if continued is not None:
-        info = store.conversation(continued.conversation_id)
         stored = store.transcript(continued.conversation_id) or []
-        return _turn(store, continued.conversation_id, stored, messages, hashes, info=info)
+        view = _view_of(store, continued.conversation_id)
+        return _turn(store, continued.conversation_id, stored, messages, hashes, view=view)
     # Sharing only a system prompt doesn't make a branch: unrelated conversations often share one.
     diverged = _longest([m for m in matches if m.branches_after(system_prompt_length(messages))])
     new_id = f"c-{uuid.uuid4().hex[:16]}"
@@ -114,8 +114,13 @@ def plan_turn(store: Store, messages: list[dict[str, Any]], conversation_id: str
         return _turn(store, new_id, [], messages, hashes)
     shared = (store.transcript(diverged.conversation_id) or [])[: diverged.shared]
     branch_of = BranchPoint(diverged.conversation_id, diverged.shared)
-    # The branch starts with no summary; starting from the parent's snapshot is ticket #11.
-    return _turn(store, new_id, shared, messages, hashes, branch_of=branch_of)
+    view = store.branch_view(branch_of)
+    return _turn(store, new_id, shared, messages, hashes, view=view, branch_of=branch_of)
+
+
+def _view_of(store: Store, conversation_id: str) -> CompactedView:
+    info = store.conversation(conversation_id)
+    return info.view if info else CompactedView()
 
 
 def _turn(
@@ -125,14 +130,12 @@ def _turn(
     messages: list[dict[str, Any]],
     hashes: list[str],
     *,
-    info: ConversationInfo | None = None,
+    view: CompactedView = CompactedView(),
     branch_of: BranchPoint | None = None,
 ) -> ManagedTurn:
     new = [TranscriptRow(m, h) for m, h in zip(messages[len(stored):], hashes[len(stored):])]
     # The stored copies, not the harness's: they keep each reply's thinking word for word.
-    prompt = model_view(
-        [*stored, *(m for m, _ in new)], global_memory=store.global_memory(), view=info.view if info else CompactedView()
-    )
+    prompt = model_view([*stored, *(m for m, _ in new)], global_memory=store.global_memory(), view=view)
     return ManagedTurn(store, conversation_id, prompt, new, hashes[-1] if hashes else "", branch_of=branch_of)
 
 
