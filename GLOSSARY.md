@@ -65,12 +65,16 @@ How much the model may reason before answering: off, or a named budget such as l
 _Avoid_: reasoning mode, effort (except when naming a harness field: `reasoning_effort`, `output_config.effort`)
 
 **Reasoning budget**:
-The most thinking tokens a thinking level allows in one reply. When it runs out, the model is nudged to stop thinking and answer.
+The most thinking tokens a thinking level allows in one reply, shrunk when the output cap leaves less than that beside the answer room. When it runs out, the model is nudged to stop thinking and answer.
 _Avoid_: thinking limit, max reasoning
 
 **Output cap**:
 The most tokens a harness lets one reply have (`max_tokens`, or `max_completion_tokens` on Chat Completions), thinking included.
 _Avoid_: max output, answer length
+
+**Answer room**:
+The part of a reply's output cap kept for the answer when thinking is on. The reasoning budget shrinks to fit what is left.
+_Avoid_: answer budget, reserve
 
 **Thinking governor**:
 The part of the proxy that sets each request's thinking level and ends thinking early when the reasoning starts repeating itself.

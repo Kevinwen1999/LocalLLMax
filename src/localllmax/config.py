@@ -52,12 +52,32 @@ class LoopDetectorSettings:
 
 
 @dataclass(frozen=True)
+class AnswerRoom:
+    """How much of a harness's output cap is kept for the answer. The cap counts thinking too,
+    so with thinking on, the reasoning budget shrinks to fit what the answer leaves."""
+
+    # The answer keeps this share of the cap (`answer_room_fraction` in the config), and never
+    # fewer than `min_answer_tokens`.
+    fraction: float = 0.5
+    min_answer_tokens: int = 1024
+    # A shrunk budget never goes below this: 256 is the smallest the runtime eval saw end cleanly.
+    min_budget_tokens: int = 256
+
+    def budget_within(self, level_budget: int, cap: int) -> int:
+        """The level's budget, shrunk so the answer keeps its room within `cap`. Never more
+        than the level's budget."""
+        room = max(self.min_answer_tokens, int(cap * self.fraction))
+        return min(level_budget, max(self.min_budget_tokens, cap - room))
+
+
+@dataclass(frozen=True)
 class ThinkingSettings:
     """Thinking levels and the thinking governor's settings, shared by all profiles."""
 
     levels: dict[str, int]
     budget_message: str
     loop_detector: LoopDetectorSettings
+    answer_room: AnswerRoom
 
 # Passthrough: the harness's history reaches the model as sent. Managed: the proxy keeps the
 # conversation and builds each prompt from its transcript.
@@ -236,7 +256,22 @@ def _parse_thinking(raw: dict[str, Any]) -> ThinkingSettings:
         # so it is dropped. The leading edge is left alone: a single space is what keeps the cache.
         budget_message=raw.get("budget_message", DEFAULT_BUDGET_MESSAGE).rstrip(),
         loop_detector=LoopDetectorSettings(**raw.get("loop_detector", {})),
+        answer_room=_parse_answer_room(raw),
     )
+
+
+def _parse_answer_room(raw: dict[str, Any]) -> AnswerRoom:
+    defaults = AnswerRoom()
+    fraction = raw.get("answer_room_fraction", defaults.fraction)
+    if isinstance(fraction, bool) or not isinstance(fraction, int | float) or not 0 < fraction < 1:
+        raise ValueError(f"thinking.answer_room_fraction must be a number between 0 and 1, not {fraction!r}")
+    tokens = {}
+    for key in ("min_answer_tokens", "min_budget_tokens"):
+        value = raw.get(key, getattr(defaults, key))
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"thinking.{key} must be a positive whole number of tokens, not {value!r}")
+        tokens[key] = value
+    return AnswerRoom(fraction=float(fraction), **tokens)
 
 
 def _parse_profile(

@@ -20,6 +20,7 @@ log = logging.getLogger("localllmax.governor")
 # How each intervention is logged; the runtime eval finds them by these words and the completion id.
 LOOP_ENDED_LOG = "thinking loop detected; ending thinking"
 BUDGET_REACHED_LOG = "thinking budget reached"
+BUDGET_SHRUNK_LOG = "reasoning budget shrunk to leave room for the answer within the output cap"
 
 # The values a harness may send in OpenAI's `reasoning_effort` field, mapped to thinking levels.
 REASONING_EFFORT_TO_LEVEL: dict[str, str] = {
@@ -111,8 +112,24 @@ class _EngineFields:
         return {**self.defaults, **kept, **self.thinking_fields}
 
 
-def _engine_fields(profile: Profile, thinking: ThinkingSettings, level: str, body: dict[str, Any]) -> _EngineFields:
+def _engine_fields(
+    profile: Profile, thinking: ThinkingSettings, level: str, body: dict[str, Any], cap: int | None
+) -> _EngineFields:
     budget = thinking.levels[level]
+    if budget and cap is not None:
+        # Thinking stays on however little room there is: turning it off would change the
+        # rendered prompt and cost a full reprocess (ADR 0002). The budget doesn't.
+        level_budget, budget = budget, thinking.answer_room.budget_within(budget, cap)
+        if budget < level_budget:
+            log.info(
+                "%s profile=%s level=%s level_budget_tokens=%d max_tokens=%d budget_tokens=%d",
+                BUDGET_SHRUNK_LOG,
+                profile.name,
+                level,
+                level_budget,
+                cap,
+                budget,
+            )
     sampling = {**(QWEN_THINKING_SAMPLING if budget else QWEN_NON_THINKING_SAMPLING), **profile.sampling_overrides}
     thinking_fields: dict[str, Any]
     if budget:
@@ -132,19 +149,21 @@ def prepare_request(profile: Profile, thinking: ThinkingSettings, body: dict[str
     """A Chat Completions request as the engine should see it.
 
     Sampler defaults for the thinking level fill gaps. The thinking level travels as a
-    reasoning budget, or as `enable_thinking: false` when off. `reasoning_effort` is consumed
+    reasoning budget, or as `enable_thinking: false` when off. With an output cap, the budget
+    shrinks to leave the answer room within it; the cap itself is sent as is. `reasoning_effort` is consumed
     here, not forwarded: the Qwen3.8 template rejects most values and writes the rest into
     the system message, which would force a full reprocess whenever it changed (ADR 0002).
     The model name maps to the engine's. Nothing else changes.
     """
     level = _reasoning_effort_level(body) or profile.default_thinking_level
-    fields = _engine_fields(profile, thinking, level, body)
+    cap = _output_cap(body, CHAT_COMPLETIONS_CAP_FIELDS)
+    fields = _engine_fields(profile, thinking, level, body, cap)
     harness = {k: v for k, v in body.items() if k != "reasoning_effort"}
     return PreparedRequest(
         body={**fields.apply(harness), "model": profile.upstream_model},
         level=level,
         budget_tokens=fields.budget_tokens,
-        output_cap=_output_cap(body, CHAT_COMPLETIONS_CAP_FIELDS),
+        output_cap=cap,
     )
 
 
@@ -156,10 +175,12 @@ def prepare_messages_request(profile: Profile, thinking: ThinkingSettings, body:
     harness picks a thinking level with `reasoning_effort`, then `thinking` (disabled is off;
     an enabled budget picks the smallest level that covers it), then `output_config.effort`.
     All three are consumed: the engine would turn them into its own budget or
-    `reasoning_effort`, bypassing the governor.
+    `reasoning_effort`, bypassing the governor. As on Chat Completions, the level's budget
+    shrinks to leave the answer room within `max_tokens`.
     """
     level = _messages_level(profile, thinking, body)
-    top_level, extra = _engine_fields(profile, thinking, level, body).split(MESSAGES_TOP_LEVEL_FIELDS)
+    cap = _output_cap(body, MESSAGES_CAP_FIELDS)
+    top_level, extra = _engine_fields(profile, thinking, level, body, cap).split(MESSAGES_TOP_LEVEL_FIELDS)
     harness = {k: v for k, v in body.items() if k not in ("reasoning_effort", "thinking")}
     output_config = harness.pop("output_config", None)
     if isinstance(output_config, dict) and (rest := {k: v for k, v in output_config.items() if k != "effort"}):
@@ -173,7 +194,7 @@ def prepare_messages_request(profile: Profile, thinking: ThinkingSettings, body:
         },
         level=level,
         budget_tokens=top_level.budget_tokens,
-        output_cap=_output_cap(body, MESSAGES_CAP_FIELDS),
+        output_cap=cap,
     )
 
 

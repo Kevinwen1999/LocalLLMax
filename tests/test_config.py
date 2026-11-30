@@ -39,3 +39,24 @@ def test_proxy_accepts_loopback_hosts(tmp_path: Path, host: str) -> None:
     config_file.write_text(BASE_CONFIG.replace('host = "127.0.0.1"', f'host = "{host}"'))
 
     assert load_config(config_file).proxy.host == host
+
+
+@pytest.mark.parametrize(
+    ("setting", "named"),
+    [
+        ("answer_room_fraction = 0.0", "answer_room_fraction"),
+        ("answer_room_fraction = 1.0", "answer_room_fraction"),
+        ("answer_room_fraction = 1.5", "answer_room_fraction"),
+        ('answer_room_fraction = "half"', "answer_room_fraction"),
+        ("min_answer_tokens = 0", "min_answer_tokens"),
+        ("min_answer_tokens = 512.5", "min_answer_tokens"),
+        ("min_budget_tokens = -1", "min_budget_tokens"),
+        ("min_budget_tokens = true", "min_budget_tokens"),
+    ],
+)
+def test_answer_room_settings_out_of_range_are_refused(tmp_path: Path, setting: str, named: str) -> None:
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(BASE_CONFIG + f"\n[thinking]\n{setting}\n")
+
+    with pytest.raises(ValueError, match=named):
+        load_config(config_file)

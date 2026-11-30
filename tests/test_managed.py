@@ -256,6 +256,18 @@ async def test_a_reply_that_ends_on_the_output_cap_is_still_recorded(
     }
 
 
+async def test_a_managed_turn_shrinks_its_reasoning_budget_to_leave_room_for_the_answer(
+    managed: httpx.AsyncClient, engine: FakeLlamaServer
+) -> None:
+    engine.reply_json(completion("SQLite.", "One file."))
+
+    await send(managed, "conv-1", [SYSTEM, ASK], max_tokens=4096)
+
+    [sent] = engine.requests
+    assert sent["reasoning_budget_tokens"] == 2048  # medium (4096), with half of 4096 kept for the answer
+    assert sent["max_tokens"] == 4096
+
+
 async def test_a_reply_on_the_output_cap_is_recorded_even_when_its_thinking_cannot_be_counted(
     managed: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
 ) -> None:

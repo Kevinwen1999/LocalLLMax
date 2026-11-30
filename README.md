@@ -57,12 +57,27 @@ Each level is a reasoning budget in tokens, set under `[thinking.levels]` in `lo
 When the budget runs out, the model is nudged to stop thinking and answer.
 
 A harness's **output cap** (`max_tokens`, or `max_completion_tokens` on Chat Completions)
-counts thinking as well as the answer. A cap the harness meant as "answer length" can run out
-partway through the answer: at `medium` (4096) with a cap of 8192, the answer gets only about
-4096 tokens. Every reply's usage log line shows the cap (`max_tokens=`, `none` when the
-harness sent none) and the finish reason. A reply that ends on the cap is logged as a warning
-naming the profile, the completion and how many of its tokens were thinking. When you see it,
-raise the harness's output limit (in opencode, the model's `limit.output`).
+counts thinking as well as the answer. So when thinking is on and the harness sends a cap, the
+reasoning budget shrinks to leave room for the answer:
+
+```
+answer room = max(min_answer_tokens, cap × answer_room_fraction)
+budget      = min(level budget, max(min_budget_tokens, cap − answer room))
+```
+
+The defaults, under `[thinking]`, are `answer_room_fraction = 0.5`, `min_answer_tokens = 1024`
+and `min_budget_tokens = 256`. With a cap of 8192, `high` thinks for at most 4096 tokens
+instead of 12288, so the reply can't run out inside its thinking. The cap still reaches the
+engine unchanged, and thinking is never switched off, which would cost a full reprocess. The
+governor logs each shrunk budget, with the level's own budget and the cap.
+
+A cap can still run out partway through the answer: at `medium` (4096) with a cap of 8192,
+the answer gets about 4096 tokens. Every reply's usage log line shows the cap (`max_tokens=`,
+`none` when the harness sent none) and the finish reason. A reply that ends on the cap is
+logged as a warning naming the profile, the completion and how many of its tokens were
+thinking. When you see it, raise the harness's output limit (in opencode, the model's
+`limit.output`), or raise `answer_room_fraction` to give the answer more room at the cost of
+thinking.
 
 ### Managed conversations
 
