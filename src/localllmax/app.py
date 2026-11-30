@@ -34,6 +34,9 @@ log = logging.getLogger("localllmax.proxy")
 
 # How a harness names the managed conversation a request belongs to.
 CONVERSATION_HEADER = "X-Conversation-Id"
+# The answer to a request whose harness left while it waited for the generation slot (nginx's
+# "client closed request"); nothing reads it.
+HARNESS_LEFT_STATUS = 499
 # How long a shutdown waits for compaction and embedding in progress before cancelling them.
 SHUTDOWN_GRACE_SECONDS = 30.0
 # How long /health waits on each llama-server (one busy generating still answers at once).
@@ -155,7 +158,16 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
 
         upstream_url = profile.upstream.url
         hold = generation_slot.hold(profile.name)
-        await hold.acquire()
+
+        async def harness_left() -> None:
+            # The body is read, so the server's next message is the harness leaving. An ASGI
+            # server reports that as a message; it doesn't cancel this handler.
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+
+        if not await hold.acquire(harness_left):
+            # Nobody is left to read this.
+            return Response(status_code=HARNESS_LEFT_STATUS)
         upstream_body = prepared.body
         turn = None
         reply_headers: dict[str, str] = {}
