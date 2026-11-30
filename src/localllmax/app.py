@@ -24,6 +24,8 @@ from localllmax.config import Config, Upstream
 from localllmax.embedding import Embedder
 from localllmax.governor import InvalidRequest, ThinkingWatcher
 from localllmax.managed import ConversationMismatch, ManagedTurn, plan_turn
+from localllmax.replies import completion_id
+from localllmax.slot import GenerationSlot
 from localllmax.sse import SseDecoder
 from localllmax.store import Store
 from localllmax.tokens import RENDERING_FIELDS, count_text_tokens
@@ -71,23 +73,6 @@ def relay_engine_error(api: Api, status: int, content: bytes) -> Response:
     return api.error(400, "context_length_exceeded", api.overflow_message(*overflow), param="messages")
 
 
-class _SlotHold:
-    """One acquisition of the generation slot, released exactly once however the request ends."""
-
-    def __init__(self, slot: asyncio.Lock) -> None:
-        self._slot = slot
-        self._held = False
-
-    async def acquire(self) -> None:
-        await self._slot.acquire()
-        self._held = True
-
-    def release(self) -> None:
-        if self._held:
-            self._held = False
-            self._slot.release()
-
-
 def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | None = None) -> Starlette:
     client = httpx.AsyncClient(transport=upstream_transport, timeout=None)
     store = Store(config.store_path)
@@ -102,7 +87,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         )
     embedder = Embedder(store, client, embeddings.url if embeddings else None)
     # One generation at a time: the main server has a single slot shared by every harness.
-    generation_slot = asyncio.Lock()
+    generation_slot = GenerationSlot()
 
     async def list_models(request: Request) -> JSONResponse:
         return JSONResponse(
@@ -170,7 +155,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             return api.error(400, "invalid_value", str(exc), param=exc.param)
 
         upstream_url = profile.upstream.url
-        hold = _SlotHold(generation_slot)
+        hold = generation_slot.hold(profile.name)
         await hold.acquire()
         upstream_body = prepared.body
         turn = None
@@ -253,6 +238,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             try:
                 async for data in reply.aiter_bytes():
                     for event in decoder.feed(data):
+                        hold.completion_id = hold.completion_id or completion_id(event)
                         usage.observe(event)
                         if turn is not None:
                             turn.observe(event)
