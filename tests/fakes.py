@@ -191,3 +191,55 @@ class RoutingTransport(httpx.AsyncBaseTransport):
             # A host with no fake behaves like a llama-server that isn't running.
             raise httpx.ConnectError("connection refused", request=request)
         return await transport.handle_async_request(request)
+
+
+# The replies a HeldEngine gives: a streamed one naming its completion in its first event, and a
+# whole one.
+HELD_COMPLETION_ID = "chatcmpl-held"
+HELD_STREAM: list[dict[str, Any]] = [
+    {"id": HELD_COMPLETION_ID, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta, "finish_reason": end}]}
+    for delta, end in [({"role": "assistant", "content": "Hel"}, None), ({"content": "lo."}, None), ({}, "stop")]
+]
+HELD_REPLY: dict[str, Any] = {
+    "id": HELD_COMPLETION_ID,
+    "object": "chat.completion",
+    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Hello."}}],
+}
+
+
+class HeldEngine:
+    """A main server whose first generation is held open until `release` is set: a stream after
+    its first event, a whole reply before it's sent. `holding` is set once the proxy is waiting
+    on it. Later generations answer at once. Unlike FakeLlamaServer, whose transport hands the
+    proxy a stream all at once, this lets a test act while a reply is still generating."""
+
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+        self.holding = asyncio.Event()
+        self.generations = 0
+        self.transport = httpx.MockTransport(self._generate)
+
+    async def _generate(self, request: httpx.Request) -> httpx.Response:
+        self.generations += 1
+        held = self.generations == 1
+        if json.loads(request.content).get("stream"):
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_HeldStream(self, held))
+        if held:
+            self.holding.set()
+            await self.release.wait()
+        return httpx.Response(200, json=HELD_REPLY)
+
+
+class _HeldStream(httpx.AsyncByteStream):
+    def __init__(self, engine: HeldEngine, held: bool) -> None:
+        self._engine = engine
+        self._held = held
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for i, event in enumerate(HELD_STREAM):
+            yield sse(event)
+            # Runs once the proxy has relayed the first event and asks for the next.
+            if i == 0 and self._held:
+                self._engine.holding.set()
+                await self._engine.release.wait()
+        yield b"data: [DONE]\n\n"

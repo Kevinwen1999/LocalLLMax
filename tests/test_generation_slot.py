@@ -4,18 +4,14 @@ queued request doesn't look like a hung one."""
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-from collections.abc import AsyncIterator
 from pathlib import Path
 
-import httpx
 import pytest
 
-from localllmax.slot import SLOT_TAKEN_LOG, SLOT_WAIT_ENDED_LOG
+from localllmax.slot import SLOT_WAIT_ENDED_LOG, SLOT_WAIT_STARTED_LOG
 from tests.conftest import BASE_CONFIG, make_proxy
-from tests.fakes import sse
-from tests.test_passthrough import COMPLETION, MESSAGES, STREAM
+from tests.fakes import HELD_COMPLETION_ID, HeldEngine
 
 # A second passthrough profile, so the log lines can tell the waiting request from the holder.
 TWO_PROFILES_CONFIG = BASE_CONFIG + """
@@ -26,45 +22,8 @@ upstream_model = "qwen3.8-27b"
 """
 
 
-class HeldEngine:
-    """An engine whose first reply is held open until `release` is set: a stream after its first
-    event, a whole reply before it's sent. `holding` is set once the proxy is waiting on it.
-    (The fake llama-server can't do this: its transport hands the proxy a stream all at once.)"""
-
-    def __init__(self) -> None:
-        self.release = asyncio.Event()
-        self.holding = asyncio.Event()
-        self.requests = 0
-        self.transport = httpx.MockTransport(self._handle)
-
-    async def _handle(self, request: httpx.Request) -> httpx.Response:
-        self.requests += 1
-        held = self.requests == 1
-        if json.loads(request.content).get("stream"):
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_Stream(self, held))
-        if held:
-            self.holding.set()
-            await self.release.wait()
-        return httpx.Response(200, json=COMPLETION)
-
-
-class _Stream(httpx.AsyncByteStream):
-    def __init__(self, engine: HeldEngine, held: bool) -> None:
-        self._engine = engine
-        self._held = held
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        for i, event in enumerate(STREAM):
-            yield sse(event)
-            # Runs once the proxy has relayed the first event and asks for the next.
-            if i == 0 and self._held:
-                self._engine.holding.set()
-                await self._engine.release.wait()
-        yield b"data: [DONE]\n\n"
-
-
 def chat(model: str, *, stream: bool = False) -> dict[str, object]:
-    return {"model": model, "messages": MESSAGES, "stream": stream}
+    return {"model": model, "messages": [{"role": "user", "content": "Say hello."}], "stream": stream}
 
 
 def slot_lines(caplog: pytest.LogCaptureFixture, what: str) -> list[str]:
@@ -84,8 +43,11 @@ async def test_a_request_behind_a_generation_logs_that_it_is_waiting_and_for_how
         await asyncio.sleep(0.2)
 
         # Logged as soon as the second request queues, while the first is still generating.
-        [waiting] = slot_lines(caplog, SLOT_TAKEN_LOG)
-        assert "profile=qwen3.8-other holder_profile=qwen3.8-passthrough holder_completion=chatcmpl-2" in waiting
+        [waiting] = slot_lines(caplog, SLOT_WAIT_STARTED_LOG)
+        assert (
+            f"profile=qwen3.8-other holder_profile=qwen3.8-passthrough holder_completion={HELD_COMPLETION_ID}"
+            in waiting
+        )
         assert slot_lines(caplog, SLOT_WAIT_ENDED_LOG) == []
 
         engine.release.set()
@@ -113,8 +75,29 @@ async def test_a_holder_whose_completion_is_not_named_yet_is_logged_as_none(
         engine.release.set()
         await asyncio.gather(first, second)
 
-    [waiting] = slot_lines(caplog, SLOT_TAKEN_LOG)
+    [waiting] = slot_lines(caplog, SLOT_WAIT_STARTED_LOG)
     assert "holder_profile=qwen3.8-passthrough holder_completion=none" in waiting
+
+
+async def test_every_request_queued_behind_a_generation_logs_its_wait(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    engine = HeldEngine()
+    caplog.set_level(logging.INFO, logger="localllmax")
+
+    async with make_proxy(tmp_path, engine.transport, config=TWO_PROFILES_CONFIG) as proxy:
+        first = asyncio.create_task(proxy.post("/v1/chat/completions", json=chat("qwen3.8-passthrough", stream=True)))
+        await engine.holding.wait()
+        queued = [
+            asyncio.create_task(proxy.post("/v1/chat/completions", json=chat(model)))
+            for model in ("qwen3.8-other", "qwen3.8-passthrough")
+        ]
+        await asyncio.sleep(0.05)
+        engine.release.set()
+        await asyncio.gather(first, *queued)
+
+    assert len(slot_lines(caplog, SLOT_WAIT_STARTED_LOG)) == 2
+    assert len(slot_lines(caplog, SLOT_WAIT_ENDED_LOG)) == 2
 
 
 async def test_requests_that_find_the_slot_free_log_nothing_about_it(
@@ -129,7 +112,7 @@ async def test_requests_that_find_the_slot_free_log_nothing_about_it(
             response = await proxy.post("/v1/chat/completions", json=chat(model, stream=stream))
             assert response.status_code == 200
 
-    assert slot_lines(caplog, SLOT_TAKEN_LOG) == []
+    assert slot_lines(caplog, SLOT_WAIT_STARTED_LOG) == []
     assert slot_lines(caplog, SLOT_WAIT_ENDED_LOG) == []
 
 
@@ -142,7 +125,8 @@ async def test_a_request_given_up_while_waiting_leaves_the_slot_free_and_never_g
     async with make_proxy(tmp_path, engine.transport, config=TWO_PROFILES_CONFIG) as proxy:
         first = asyncio.create_task(proxy.post("/v1/chat/completions", json=chat("qwen3.8-passthrough", stream=True)))
         await engine.holding.wait()
-        # The harness disconnects while its request is queued.
+        # The request is cancelled while queued (the test transport runs the proxy in the
+        # client's task, so cancelling the client cancels the queued request).
         gone = asyncio.create_task(proxy.post("/v1/chat/completions", json=chat("qwen3.8-other")))
         await asyncio.sleep(0.05)
         gone.cancel()
@@ -151,9 +135,13 @@ async def test_a_request_given_up_while_waiting_leaves_the_slot_free_and_never_g
 
         engine.release.set()
         assert (await first).status_code == 200
-        # The slot is free: a later request isn't stuck behind the one that gave up.
+        # The slot is free: a later request isn't stuck behind the one that gave up, and doesn't
+        # count it as queued ahead of it.
         later = await asyncio.wait_for(proxy.post("/v1/chat/completions", json=chat("qwen3.8-passthrough")), timeout=2)
 
     assert later.status_code == 200
-    assert engine.requests == 2
+    assert engine.generations == 2
+    # Only the request that gave up queued; the later one found the slot free.
+    [waiting] = slot_lines(caplog, SLOT_WAIT_STARTED_LOG)
+    assert "profile=qwen3.8-other" in waiting
     assert slot_lines(caplog, SLOT_WAIT_ENDED_LOG) == []

@@ -24,7 +24,6 @@ from localllmax.config import Config, Upstream
 from localllmax.embedding import Embedder
 from localllmax.governor import InvalidRequest, ThinkingWatcher
 from localllmax.managed import ConversationMismatch, ManagedTurn, plan_turn
-from localllmax.replies import completion_id
 from localllmax.slot import GenerationSlot
 from localllmax.sse import SseDecoder
 from localllmax.store import Store
@@ -238,8 +237,8 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             try:
                 async for data in reply.aiter_bytes():
                     for event in decoder.feed(data):
-                        hold.completion_id = hold.completion_id or completion_id(event)
                         usage.observe(event)
+                        hold.completion_id = usage.completion_id
                         if turn is not None:
                             turn.observe(event)
                         if prepared.thinking_on and watcher.observe(event):
