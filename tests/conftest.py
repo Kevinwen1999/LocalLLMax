@@ -6,6 +6,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from starlette.applications import Starlette
 
 from localllmax.app import create_app
 from localllmax.config import Config, load_config
@@ -72,13 +73,23 @@ async def make_proxy(
     """An HTTP client for a proxy configured with `config` (TOML text, or a Config built in the
     test), forwarding through `upstream_transport`. The proxy starts up and shuts down around
     it as `serve` runs it, which httpx's ASGI transport alone doesn't do."""
+    async with make_app(tmp_path, upstream_transport, config=config) as app:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
+            yield client
+
+
+@contextlib.asynccontextmanager
+async def make_app(
+    tmp_path: Path, upstream_transport: httpx.AsyncBaseTransport, *, config: str | Config = BASE_CONFIG
+) -> AsyncIterator[Starlette]:
+    """The proxy's ASGI app, started up and shut down around the block, for a test that drives
+    it directly (as make_proxy's client can't: see tests/harness.py)."""
     app = create_app(
         config if isinstance(config, Config) else load_test_config(tmp_path, config),
         upstream_transport=upstream_transport,
     )
     async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
-            yield client
+        yield app
 
 
 def load_test_config(tmp_path: Path, config: str = BASE_CONFIG) -> Config:
