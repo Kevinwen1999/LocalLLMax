@@ -16,11 +16,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import uuid
 from typing import Any
 
 from localllmax.replies import first_choice
 from localllmax.store import BranchPoint, CompactedView, PrefixMatch, Store, TranscriptRow
+
+log = logging.getLogger("localllmax.managed")
 
 
 class ConversationMismatch(ValueError):
@@ -45,6 +48,7 @@ class ManagedTurn:
         history_hash: str,
         *,
         branch_of: BranchPoint | None = None,
+        extends: str | None = None,
     ) -> None:
         self._store = store
         self.conversation_id = conversation_id
@@ -54,6 +58,9 @@ class ManagedTurn:
         # The prefix hash of the whole history the reply follows.
         self._history_hash = history_hash
         self._branch_of = branch_of
+        # The stored conversation the turn builds on (the one it continues, or a branch's
+        # parent); None for a new conversation.
+        self._extends = extends
         self._streamed = StreamedMessage()
 
     def observe(self, event: dict[str, Any]) -> None:
@@ -66,21 +73,28 @@ class ManagedTurn:
         # harness never got a whole reply, so it resends the turn.
         if not self._streamed.finished:
             return False
-        self._record(self._streamed.message())
-        return True
+        return self._record(self._streamed.message())
 
     def record_whole(self, payload: dict[str, Any]) -> bool:
         """Record a non-streamed reply; True if the turn was recorded."""
         message = first_choice(payload).get("message")
         if not isinstance(message, dict):
             return False
-        self._record(message)
-        return True
+        return self._record(message)
 
-    def _record(self, reply: dict[str, Any]) -> None:
+    def _record(self, reply: dict[str, Any]) -> bool:
+        # The conversation the turn builds on was deleted while it generated. Recording would
+        # bring it back holding only this turn (or, for a branch, fail on its missing parent);
+        # the harness's next turn starts a new conversation from its whole history instead.
+        if self._extends is not None and self._store.conversation(self._extends) is None:
+            log.warning(
+                "conversation %s was deleted during this turn; its reply is not recorded", self._extends
+            )
+            return False
         # A new conversation or branch is only created now, so a failed turn leaves nothing behind.
         rows = [*self._new, TranscriptRow(reply, _chain(self._history_hash, reply))]
         self._store.append(self.conversation_id, rows, branch_of=self._branch_of)
+        return True
 
 
 def plan_turn(store: Store, messages: list[dict[str, Any]], conversation_id: str | None) -> ManagedTurn:
@@ -139,7 +153,10 @@ def _turn(
     new = [TranscriptRow(m, h) for m, h in zip(messages[len(stored):], hashes[len(stored):])]
     # The stored copies, not the harness's: they keep each reply's thinking word for word.
     prompt = model_view([*stored, *(m for m, _ in new)], global_memory=store.global_memory(), view=view)
-    return ManagedTurn(store, conversation_id, prompt, new, hashes[-1] if hashes else "", branch_of=branch_of)
+    extends = branch_of.parent_id if branch_of else (conversation_id if stored else None)
+    return ManagedTurn(
+        store, conversation_id, prompt, new, hashes[-1] if hashes else "", branch_of=branch_of, extends=extends
+    )
 
 
 def _longest(matches: list[PrefixMatch]) -> PrefixMatch | None:

@@ -296,7 +296,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             Route("/v1/models", list_models, methods=["GET"]),
             Route(CHAT_COMPLETIONS.path, chat_completions, methods=["POST"]),
             Route(ANTHROPIC_MESSAGES.path, messages, methods=["POST"]),
-            *admin_routes(store, jobs, generation_slot),
+            *admin_routes(store, jobs),
         ],
         lifespan=lifespan,
     )

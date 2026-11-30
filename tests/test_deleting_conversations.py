@@ -130,33 +130,66 @@ async def test_a_conversation_deleted_while_it_is_compacted_and_embedded_stays_d
         while not (worker.requests and embeddings.embedding_requests):
             await asyncio.sleep(0.01)
 
+        # The delete waits for that work, then takes its results too.
         assert (await proxy.delete(f"/admin/conversations/{doomed}")).status_code == 200
         await wait_for_background(proxy)
 
-        # Their results had nowhere to go: nothing came back, and nothing failed.
         assert (await proxy.get(f"/admin/conversations/{doomed}")).status_code == 404
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING and r.name.startswith("localllmax")]
     assert set(stored_rows(tmp_path).values()) == {0}
 
 
-async def test_deleting_a_conversation_mid_turn_waits_for_the_turn_and_deletes_it_too(
-    managed: httpx.AsyncClient, engine: FakeLlamaServer
+async def test_a_new_conversation_given_a_deleted_one_s_id_gets_nothing_of_the_old_one(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer, embeddings: FakeLlamaServer
+) -> None:
+    worker.reply_json(fold_reply(), delay=0.3)
+    async with make_proxy(tmp_path, upstreams(engine, worker, embeddings), config=CONFIG) as proxy:
+        doomed = await converse(proxy, engine, range(1, 5))
+        while not worker.requests:
+            await asyncio.sleep(0.01)
+
+        assert (await proxy.delete(f"/admin/conversations/{doomed}")).status_code == 200
+        # A harness names a new conversation with the same id, as X-Conversation-Id lets it.
+        engine.reply_json(completion("Hello.", "A greeting."))
+        assert conversation_of(await send(proxy, doomed, [SYSTEM, user("Start over?")])) == doomed
+        await wait_for_background(proxy)
+
+        # The old conversation's compaction finished before the delete, not into the new one.
+        details = await conversation_details(proxy, doomed)
+        assert (details["summary"], details["message_count"]) == ("", 3)
+        assert await snapshots(proxy, doomed) == []
+
+
+@pytest.mark.parametrize(
+    "follow_up",
+    [
+        pytest.param([SYSTEM, ASK, reply("SQLite."), user("Schema?")], id="continuing it"),
+        # Regenerating the reply branches the conversation, from a parent that is then gone.
+        pytest.param([SYSTEM, ASK], id="branching from it"),
+    ],
+)
+async def test_a_turn_that_ends_after_its_conversation_was_deleted_does_not_bring_it_back(
+    managed: httpx.AsyncClient,
+    engine: FakeLlamaServer,
+    caplog: pytest.LogCaptureFixture,
+    follow_up: list[dict[str, str]],
 ) -> None:
     engine.reply_json(completion("SQLite.", "One file."))
     engine.reply_json(completion("Two tables.", "Keep it small."), delay=0.3)
     conversation = conversation_of(await send(managed, None, [SYSTEM, ASK]))
-    turn = asyncio.create_task(send(managed, conversation, [SYSTEM, ASK, reply("SQLite."), user("Schema?")]))
+    turn = asyncio.create_task(send(managed, None, follow_up))
     while len(engine.requests) < 2:
         await asyncio.sleep(0.01)
 
     deleted = await managed.delete(f"/admin/conversations/{conversation}")
 
-    # The turn finished and was recorded first, so the delete took all five messages; recording
-    # it afterwards would have brought the conversation back holding only that turn.
-    assert turn.done()
+    # The delete doesn't wait for the turn generating, and the turn's reply still reaches the
+    # harness, but it isn't recorded: that would bring the conversation back holding only it.
+    assert deleted.json() == {"deleted": conversation, "messages": 3}
+    assert not turn.done()
     assert (await turn).status_code == 200
-    assert deleted.json() == {"deleted": conversation, "messages": 5}
     assert (await managed.get("/admin/conversations")).json()["conversations"] == []
+    assert any(f"conversation {conversation} was deleted during this turn" in r.getMessage() for r in caplog.records)
 
 
 async def test_a_conversation_with_branches_is_kept_until_its_branches_are_deleted(

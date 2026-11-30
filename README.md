@@ -124,9 +124,10 @@ curl -X POST http://127.0.0.1:4000/admin/background/wait            # wait until
 
 Deleting a conversation removes its transcript, snapshots, full-text index rows and embeddings.
 A conversation with branches is refused (409, naming them), since they share its history: delete
-the branches first. If a reply is generating, the delete waits for it, so a turn in progress is
-deleted too rather than left behind. Compaction or embedding still running for the conversation
-finds nothing to write.
+the branches first. The delete waits for compaction and embedding in progress to finish, so
+none of it lands later in a new conversation given the same id. A reply generating meanwhile
+still reaches its harness but isn't recorded, and the proxy logs that; the harness's next turn
+starts a new conversation from its whole history.
 
 The global memory reaches every managed conversation after its system prompt. Editing it
 costs each conversation one full reprocess on its next turn.

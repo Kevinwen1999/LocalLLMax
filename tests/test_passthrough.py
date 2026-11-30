@@ -366,24 +366,42 @@ async def test_models_lists_configured_profile_names(proxy: httpx.AsyncClient) -
     assert [m["id"] for m in body["data"]] == ["qwen3.8-passthrough"]
 
 
-async def test_the_shipped_utility_profile_answers_without_thinking_and_records_nothing(
+ANTHROPIC_REPLY: dict[str, Any] = {
+    "id": "chatcmpl-9",
+    "type": "message",
+    "role": "assistant",
+    "content": [{"type": "text", "text": "Hello."}],
+    "stop_reason": "end_turn",
+    "usage": {"input_tokens": 3, "output_tokens": 2},
+}
+
+
+async def test_the_shipped_passthrough_profile_with_thinking_off_answers_without_thinking_and_records_nothing(
     tmp_path: Path, engine: FakeLlamaServer
 ) -> None:
     # For a harness's own small requests (opencode's session titles): quick, and never stored.
-    shipped = load_config(Path("localllmax.toml"))
+    shipped = load_config(Path(__file__).parents[1] / "localllmax.toml")
     config = dataclasses.replace(shipped, store_path=tmp_path / "localllmax.db")
     engine.reply_json(COMPLETION)
+    engine.reply_json(ANTHROPIC_REPLY)
 
     async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=config) as proxy:
         models = [m["id"] for m in (await proxy.get("/v1/models")).json()["data"]]
         response = await proxy.post(
             "/v1/chat/completions", json={"model": "qwen3.8-passthrough-fast", "messages": MESSAGES}
         )
+        # Offered on the Messages API too, like any passthrough profile.
+        on_messages = await proxy.post(
+            "/v1/messages",
+            json={"model": "qwen3.8-passthrough-fast", "max_tokens": 64, "messages": [{"role": "user", "content": "Hi"}]},
+        )
         conversations = (await proxy.get("/admin/conversations")).json()["conversations"]
 
     assert "qwen3.8-passthrough-fast" in models
     assert response.status_code == 200
-    [sent] = engine.requests
+    assert on_messages.status_code == 200
+    assert engine.paths == ["/v1/chat/completions", "/v1/messages"]
+    sent = engine.requests[0]
     assert sent["messages"] == MESSAGES
     assert sent["chat_template_kwargs"]["enable_thinking"] is False
     assert "reasoning_budget_tokens" not in sent

@@ -13,20 +13,17 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from localllmax.background import BackgroundJobs
-from localllmax.slot import GenerationSlot
 from localllmax.store import HasBranches, InvalidSearch, Store
 
 # The most matches one search returns.
 SEARCH_LIMIT = 50
-# How the admin API appears in the generation slot's log lines when it has to wait.
-ADMIN = "admin"
 
 
 def _no_conversation(conversation_id: str) -> JSONResponse:
     return JSONResponse({"error": f"No conversation {conversation_id!r}."}, status_code=404)
 
 
-def admin_routes(store: Store, jobs: BackgroundJobs, generation_slot: GenerationSlot) -> list[Route]:
+def admin_routes(store: Store, jobs: BackgroundJobs) -> list[Route]:
     async def get_global_memory(request: Request) -> JSONResponse:
         return JSONResponse({"text": store.global_memory()})
 
@@ -76,15 +73,14 @@ def admin_routes(store: Store, jobs: BackgroundJobs, generation_slot: Generation
 
     async def delete_conversation(request: Request) -> JSONResponse:
         conversation_id = request.path_params["conversation_id"]
-        # A managed turn plans and records while it holds the generation slot, so holding it
-        # here means a turn in progress finishes (and is deleted too) rather than recording
-        # into a conversation that no longer exists, which would bring it back holding only
-        # that turn. Compaction and embedding still running write nothing for a deleted one.
-        hold = generation_slot.hold(ADMIN)
-        await hold.acquire()
+        # Compaction or embedding finishing after the delete could write into a new conversation
+        # given the same id, so the delete waits for background work to finish. Nothing awaits
+        # between that and the delete, so none can start in between. A turn generating
+        # meanwhile doesn't record into a conversation that is gone (see ManagedTurn).
+        await jobs.wait()
+        if store.conversation(conversation_id) is None:
+            return _no_conversation(conversation_id)
         try:
-            if store.conversation(conversation_id) is None:
-                return _no_conversation(conversation_id)
             messages = store.delete(conversation_id)
         except HasBranches as exc:
             return JSONResponse(
@@ -94,8 +90,6 @@ def admin_routes(store: Store, jobs: BackgroundJobs, generation_slot: Generation
                 },
                 status_code=409,
             )
-        finally:
-            hold.release()
         return JSONResponse({"deleted": conversation_id, "messages": messages})
 
     async def get_transcript(request: Request) -> JSONResponse:
