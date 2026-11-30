@@ -48,7 +48,7 @@ cache_type_v = "q8_0"
 flash_attn = "on"
 cache_ram_mib = 2048
 
-# Embeddings on the RTX 3070 (used by retrieval in v2).
+# Embeddings on the RTX 3070: every transcript message is embedded for retrieval (v2).
 [upstream.embeddings]
 url = "http://127.0.0.1:9933"
 
@@ -58,6 +58,8 @@ model = "~/.cache/lm-studio/models/nomic-ai/nomic-embed-text-v1.5-GGUF/nomic-emb
 alias = "nomic-embed-text-v1.5"
 ctx_size = 2048
 embeddings = true
+# An embedding input must fit one ubatch; the proxy sends chunks of up to 2,000 characters
+# (ADR 0005), so keep the ubatch at the context size.
 extra_args = ["--batch-size", "2048", "--ubatch-size", "2048"]
 
 # Managed conversations (transcripts) and the global memory, in one SQLite file.
@@ -72,6 +74,9 @@ compaction_target_tokens = 16384
 compaction_upstream = "worker"
 # Transcript text the worker folds in one pass (it has a 16K context); more takes several passes.
 compaction_fold_chars = 24000
+# The upstream that embeds every transcript message after the reply, for retrieval in v2.
+# Optional: without it, messages are only full-text indexed.
+embedding_upstream = "embeddings"
 
 # Thinking levels: reasoning budget in tokens ("off" disables thinking). A harness picks a
 # level with `reasoning_effort` (none/minimal -> off, low, medium, high/xhigh -> high).

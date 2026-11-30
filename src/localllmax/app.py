@@ -21,6 +21,7 @@ from localllmax.apis import ANTHROPIC_MESSAGES, CHAT_COMPLETIONS, Api
 from localllmax.background import BackgroundJobs
 from localllmax.compaction import Compactor
 from localllmax.config import Config, Upstream
+from localllmax.embedding import Embedder
 from localllmax.governor import InvalidRequest, ThinkingWatcher
 from localllmax.managed import ConversationMismatch, ManagedTurn, plan_turn
 from localllmax.sse import SseDecoder
@@ -32,7 +33,7 @@ log = logging.getLogger("localllmax.proxy")
 
 # How a harness names the managed conversation a request belongs to.
 CONVERSATION_HEADER = "X-Conversation-Id"
-# How long a shutdown waits for compactions in progress before cancelling them.
+# How long a shutdown waits for compaction and embedding in progress before cancelling them.
 SHUTDOWN_GRACE_SECONDS = 30.0
 # How long /health waits on each llama-server (one busy generating still answers at once).
 HEALTH_TIMEOUT_SECONDS = 2.0
@@ -91,6 +92,13 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
     jobs = BackgroundJobs()
     worker = config.upstreams.get(config.managed.compaction_upstream)
     compactor = Compactor(store, client, config.managed, worker.url if worker else None)
+    embeddings = config.upstreams.get(config.managed.embedding_upstream)
+    if embeddings is None:
+        log.info(
+            "no embeddings upstream %r: transcript messages are full-text indexed but not embedded",
+            config.managed.embedding_upstream,
+        )
+    embedder = Embedder(store, client, embeddings.url if embeddings else None)
     # One generation at a time: the main server has a single slot shared by every harness.
     generation_slot = asyncio.Lock()
 
@@ -105,15 +113,21 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             }
         )
 
-    def schedule_compaction(turn: ManagedTurn, upstream_url: str, body: dict[str, Any]) -> None:
-        """After a turn is recorded: compact its conversation if it has grown past the trigger,
-        in the background, so the harness never waits on it. The request's tools and template
-        settings come along, since they count towards the prompt too."""
+    def schedule_embedding() -> None:
+        jobs.schedule("embed", embedder.embed_unembedded)
+
+    def after_recording(turn: ManagedTurn, upstream_url: str, body: dict[str, Any]) -> None:
+        """After a turn is recorded, in the background so the harness never waits on it:
+        compact its conversation if it has grown past the trigger, and embed the transcript
+        messages that have no embedding yet (this turn's, and any an earlier run missed). The
+        request's tools and template settings come along, since they count towards the prompt
+        too."""
         rendering = {k: body[k] for k in RENDERING_FIELDS if k in body}
         jobs.schedule(
             f"compact:{turn.conversation_id}",
             lambda: compactor.compact_if_needed(turn.conversation_id, upstream_url, rendering),
         )
+        schedule_embedding()
 
     async def generate(api: Api, request: Request) -> Response:
         """Relay one generation request to the engine endpoint of the same API."""
@@ -177,7 +191,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             try:
                 reply = await client.send(upstream_request)
                 if reply.status_code == 200 and turn is not None and turn.record_whole(reply.json()):
-                    schedule_compaction(turn, upstream_url, upstream_body)
+                    after_recording(turn, upstream_url, upstream_body)
             except httpx.TransportError as exc:
                 return upstream_unavailable(api, upstream_url, exc)
             finally:
@@ -238,7 +252,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                     yield data
                 usage.log()
                 if turn is not None and turn.record_streamed():
-                    schedule_compaction(turn, upstream_url, upstream_body)
+                    after_recording(turn, upstream_url, upstream_body)
             finally:
                 await reply.aclose()
                 hold.release()
@@ -273,6 +287,9 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
+        # Messages stored before embedding existed, or while the upstream was down, are embedded
+        # now (the embeddings server may still be loading; the next turn tries again).
+        schedule_embedding()
         yield
         await jobs.close(timeout=SHUTDOWN_GRACE_SECONDS)
         await client.aclose()

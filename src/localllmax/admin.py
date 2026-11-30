@@ -1,6 +1,6 @@
-"""The operator's admin API, on the proxy's own localhost listener: edit the global memory, and
-inspect managed conversations (their branches, summaries, core memory, snapshots and
-transcripts)."""
+"""The operator's admin API, on the proxy's own localhost listener: edit the global memory,
+inspect managed conversations (their branches, summaries, core memory, snapshots, transcripts,
+and how many of their messages are indexed and embedded), and search the full-text index."""
 
 from __future__ import annotations
 
@@ -12,7 +12,10 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from localllmax.background import BackgroundJobs
-from localllmax.store import Store
+from localllmax.store import InvalidSearch, Store
+
+# The most matches one search returns.
+SEARCH_LIMIT = 50
 
 
 def _no_conversation(conversation_id: str) -> JSONResponse:
@@ -50,10 +53,22 @@ def admin_routes(store: Store, jobs: BackgroundJobs) -> list[Route]:
         return JSONResponse({"snapshots": [asdict(s) for s in store.snapshots(conversation_id)]})
 
     async def wait_for_background(request: Request) -> JSONResponse:
-        """Returns once background work (compaction) has finished, so tests and evals can wait
-        on it instead of sleeping."""
+        """Returns once background work (compaction and embedding) has finished, so tests and
+        evals can wait on it instead of sleeping."""
         await jobs.wait()
         return JSONResponse({"idle": True})
+
+    async def search(request: Request) -> JSONResponse:
+        """Transcript messages matching a full-text query, so the operator can check what the
+        index holds (v2 retrieval will read it into prompts)."""
+        query = request.query_params.get("q", "").strip()
+        if not query:
+            return JSONResponse({"error": "Send ?q=<FTS5 query>."}, status_code=400)
+        try:
+            matches = store.search(query, limit=SEARCH_LIMIT)
+        except InvalidSearch as exc:
+            return JSONResponse({"error": f"Invalid full-text query: {exc}"}, status_code=400)
+        return JSONResponse({"matches": [m._asdict() for m in matches]})
 
     async def get_transcript(request: Request) -> JSONResponse:
         conversation_id = request.path_params["conversation_id"]
@@ -66,6 +81,7 @@ def admin_routes(store: Store, jobs: BackgroundJobs) -> list[Route]:
         Route("/admin/global-memory", get_global_memory, methods=["GET"]),
         Route("/admin/global-memory", put_global_memory, methods=["PUT"]),
         Route("/admin/background/wait", wait_for_background, methods=["POST"]),
+        Route("/admin/search", search, methods=["GET"]),
         Route("/admin/conversations", list_conversations, methods=["GET"]),
         # Before the bare id route, whose path parameter would otherwise swallow "/transcript".
         Route("/admin/conversations/{conversation_id:path}/transcript", get_transcript, methods=["GET"]),

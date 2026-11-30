@@ -78,6 +78,9 @@ class ManagedSettings:
     # How much transcript text the worker folds into the summary in one pass; more takes several
     # passes. 24,000 characters (about 6K tokens) leaves room in the worker's 16K context.
     compaction_fold_chars: int = 24000
+    # The upstream (llama-server with --embeddings) that embeds every transcript message for
+    # v2 retrieval. Optional: without it, messages are full-text indexed but not embedded.
+    embedding_upstream: str = "embeddings"
 
 
 @dataclass(frozen=True)

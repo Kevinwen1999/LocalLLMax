@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -56,16 +57,28 @@ compaction_target_tokens = 80
 """
 
 
-def make_proxy(
+# The embeddings upstream that embeds transcript messages, to add to a managed config.
+EMBEDDINGS_UPSTREAM = """
+[upstream.embeddings]
+url = "http://embeddings.fake"
+"""
+EMBEDDING_CONFIG = MANAGED_CONFIG + EMBEDDINGS_UPSTREAM
+
+
+@contextlib.asynccontextmanager
+async def make_proxy(
     tmp_path: Path, upstream_transport: httpx.AsyncBaseTransport, *, config: str | Config = BASE_CONFIG
-) -> httpx.AsyncClient:
+) -> AsyncIterator[httpx.AsyncClient]:
     """An HTTP client for a proxy configured with `config` (TOML text, or a Config built in the
-    test), forwarding through `upstream_transport`."""
+    test), forwarding through `upstream_transport`. The proxy starts up and shuts down around
+    it as `serve` runs it, which httpx's ASGI transport alone doesn't do."""
     app = create_app(
         config if isinstance(config, Config) else load_test_config(tmp_path, config),
         upstream_transport=upstream_transport,
     )
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test")
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
+            yield client
 
 
 def load_test_config(tmp_path: Path, config: str = BASE_CONFIG) -> Config:
@@ -92,8 +105,19 @@ def worker() -> FakeLlamaServer:
     return FakeLlamaServer()
 
 
-def upstreams(engine: FakeLlamaServer, worker: FakeLlamaServer) -> RoutingTransport:
-    return RoutingTransport({"main.fake": engine, "worker.fake": worker})
+@pytest.fixture
+def embeddings() -> FakeLlamaServer:
+    """The fake embeddings server, which embeds transcript messages."""
+    return FakeLlamaServer()
+
+
+def upstreams(
+    engine: FakeLlamaServer, worker: FakeLlamaServer, embeddings: FakeLlamaServer | None = None
+) -> RoutingTransport:
+    """The fake main and worker servers, and the embeddings server if given (without it, that
+    upstream behaves like one that isn't running)."""
+    servers = {"main.fake": engine, "worker.fake": worker}
+    return RoutingTransport(servers if embeddings is None else {**servers, "embeddings.fake": embeddings})
 
 
 @pytest.fixture
@@ -102,6 +126,15 @@ async def managed(
 ) -> AsyncIterator[httpx.AsyncClient]:
     """A proxy with the managed profiles, backed by the fake main and worker servers."""
     async with make_proxy(tmp_path, upstreams(engine, worker), config=MANAGED_CONFIG) as client:
+        yield client
+
+
+@pytest.fixture
+async def embedding_proxy(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer, embeddings: FakeLlamaServer
+) -> AsyncIterator[httpx.AsyncClient]:
+    """A managed proxy that embeds its transcript messages with the fake embeddings server."""
+    async with make_proxy(tmp_path, upstreams(engine, worker, embeddings), config=EMBEDDING_CONFIG) as client:
         yield client
 
 
