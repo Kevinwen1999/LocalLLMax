@@ -125,7 +125,8 @@ async def test_the_engine_receives_the_harness_request_plus_governor_and_sampler
     tools = [{"name": "read_file", "description": "Read a file.", "input_schema": {"type": "object"}}]
     harness = {
         "model": "qwen3.8-passthrough",
-        "max_tokens": 1024,
+        # Room for the level's whole budget and the answer, so the budget isn't shrunk.
+        "max_tokens": 16384,
         "system": [{"type": "text", "text": "You are a coding agent."}],
         "messages": MESSAGES,
         "tools": tools,
@@ -194,7 +195,8 @@ async def test_harness_thinking_level_overrides_the_profile_default(
     engine.reply_json(MESSAGE)
 
     await proxy.post(
-        "/v1/messages", json={"model": "qwen3.8-passthrough", "max_tokens": 64, "messages": MESSAGES, **override}
+        # A cap with room for every level's whole budget, so none is shrunk.
+        "/v1/messages", json={"model": "qwen3.8-passthrough", "max_tokens": 32000, "messages": MESSAGES, **override}
     )
 
     [sent] = engine.requests
@@ -243,7 +245,8 @@ async def test_a_thinking_budget_picks_the_smallest_level_that_covers_it(
         "/v1/messages",
         json={
             "model": "qwen3.8-passthrough",
-            "max_tokens": 64,
+            # Anthropic requires budget_tokens < max_tokens; this leaves every level's budget whole.
+            "max_tokens": 32000,
             "messages": MESSAGES,
             "thinking": {"type": "enabled", "budget_tokens": requested},
             "output_config": {"effort": "low"},  # the more specific budget wins
@@ -393,6 +396,32 @@ async def test_token_counts_are_logged_for_streamed_and_whole_messages(
     # Anthropic's input_tokens excludes cache reads, so the prompt is the two together.
     assert "completion=m-s prompt_tokens=320 cached_tokens=300 processed_tokens=20 completion_tokens=42" in streamed
     assert "completion=m-w prompt_tokens=512 cached_tokens=500 processed_tokens=12 completion_tokens=9" in whole
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_the_level_a_thinking_budget_picks_shrinks_to_leave_room_for_the_answer(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, stream: bool
+) -> None:
+    if stream:
+        engine.reply_stream(message_stream(["ok"]))
+    else:
+        engine.reply_json(MESSAGE)
+
+    await proxy.post(
+        "/v1/messages",
+        json={
+            "model": "qwen3.8-passthrough",
+            "max_tokens": 8192,
+            "messages": MESSAGES,
+            "thinking": {"type": "enabled", "budget_tokens": 8000},  # picks high (12288)
+            "stream": stream,
+        },
+    )
+
+    [sent] = engine.requests
+    # Half of the 8192 cap is kept for the answer.
+    assert sent["extra_params"]["reasoning_budget_tokens"] == 4096
+    assert sent["max_tokens"] == 8192
 
 
 async def test_the_usage_log_line_shows_the_output_cap_and_stop_reason_for_streamed_and_whole_messages(

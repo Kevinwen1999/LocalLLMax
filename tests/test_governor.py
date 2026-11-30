@@ -276,6 +276,78 @@ async def test_a_reply_that_ends_on_its_own_logs_no_warning(
     assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
 
 
+# The worked examples from #19 with the default levels (low 1024, medium 4096, high 12288) and
+# answer room: half the output cap, at least 1024 tokens; a budget never shrinks below 256.
+ANSWER_ROOM_EXAMPLES = [
+    (None, {"low": 1024, "medium": 4096, "high": 12288}),
+    (32000, {"low": 1024, "medium": 4096, "high": 12288}),
+    (8192, {"low": 1024, "medium": 4096, "high": 4096}),
+    (4096, {"low": 1024, "medium": 2048, "high": 2048}),
+    (1024, {"low": 256, "medium": 256, "high": 256}),
+]
+
+
+@pytest.mark.parametrize(
+    ("cap", "level", "budget"),
+    [(cap, level, budget) for cap, budgets in ANSWER_ROOM_EXAMPLES for level, budget in budgets.items()],
+)
+async def test_the_reasoning_budget_shrinks_to_leave_room_for_the_answer_within_the_output_cap(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, cap: int | None, level: str, budget: int
+) -> None:
+    engine.reply_json(COMPLETION)
+    cap_field = {} if cap is None else {"max_tokens": cap}
+
+    await proxy.post(
+        "/v1/chat/completions",
+        json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "reasoning_effort": level, **cap_field},
+    )
+
+    [sent] = engine.requests
+    assert sent["reasoning_budget_tokens"] == budget
+    # The harness's cap reaches the engine as sent, and thinking stays on.
+    assert sent.get("max_tokens") == cap
+    assert "chat_template_kwargs" not in sent
+
+
+async def test_a_shrunk_reasoning_budget_is_logged_and_reaching_it_reports_the_shrunk_budget(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    forced = [*VARIED[:3], BUDGET_MESSAGE]
+    engine.reply_stream(reasoning_stream(forced, "Rayleigh scattering.", "chatcmpl-fit"))
+    caplog.set_level(logging.INFO, logger="localllmax")
+
+    await proxy.post(
+        "/v1/chat/completions",
+        json={
+            "model": "qwen3.8-passthrough",
+            "messages": MESSAGES,
+            "reasoning_effort": "high",
+            "max_tokens": 8192,
+            "stream": True,
+        },
+    )
+
+    [shrunk] = [r.getMessage() for r in caplog.records if "shrunk" in r.getMessage()]
+    assert "profile=qwen3.8-passthrough" in shrunk
+    assert "level=high level_budget_tokens=12288 max_tokens=8192 budget_tokens=4096" in shrunk
+    [reached] = [r.getMessage() for r in caplog.records if "thinking budget reached" in r.getMessage()]
+    assert "completion=chatcmpl-fit level=high budget_tokens=4096" in reached
+
+
+async def test_a_budget_that_fits_the_output_cap_is_not_logged_as_shrunk(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    engine.reply_json(COMPLETION)
+    caplog.set_level(logging.INFO, logger="localllmax")
+
+    await proxy.post(
+        "/v1/chat/completions",
+        json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "max_tokens": 32000},
+    )
+
+    assert not any("shrunk" in r.getMessage() for r in caplog.records)
+
+
 async def test_a_loop_ended_by_the_governor_is_not_also_logged_as_budget_reached(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -336,6 +408,32 @@ async def test_a_configured_budget_message_is_sent_without_trailing_newlines(
 
     [sent] = engine.requests
     assert sent["reasoning_budget_message"] == "Answer now."
+
+
+@pytest.mark.parametrize(
+    ("settings", "budget"),
+    [
+        # A quarter of the 8192 cap for thinking, three quarters for the answer.
+        ("answer_room_fraction = 0.75", 2048),
+        # The answer always keeps 7000 tokens: 1192 are left for thinking.
+        ("min_answer_tokens = 7000", 1192),
+        # 7000 for the answer would leave 1192, but thinking keeps at least 1500.
+        ("min_answer_tokens = 7000\nmin_budget_tokens = 1500", 1500),
+    ],
+)
+async def test_answer_room_settings_come_from_config(
+    tmp_path: Path, engine: FakeLlamaServer, settings: str, budget: int
+) -> None:
+    engine.reply_json(COMPLETION)
+
+    config = BASE_CONFIG + f"\n[thinking]\n{settings}\n"
+    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=config) as proxy:
+        await proxy.post(
+            "/v1/chat/completions", json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "max_tokens": 8192}
+        )
+
+    [sent] = engine.requests
+    assert sent["reasoning_budget_tokens"] == budget
 
 
 async def test_thinking_levels_come_from_config(tmp_path: Path, engine: FakeLlamaServer) -> None:
