@@ -20,6 +20,10 @@ _Avoid_: memory mode, smart mode
 A profile in which the conversation reaches the model exactly as the harness sent it, apart from thinking control. Meant for harnesses that manage their own context.
 _Avoid_: raw mode, direct mode
 
+**Generation slot**:
+The main server's one place for a generation in progress, shared by every harness and profile. A request that arrives while another reply holds it queues until that reply ends.
+_Avoid_: lock, queue (for the slot itself), parallel slot
+
 ## Conversations and memory
 
 **Conversation**:

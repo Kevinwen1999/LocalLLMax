@@ -46,6 +46,11 @@ class UsageWatcher:
         self._finish_reason: str | None = None
         self._reasoning: list[str] = []
 
+    @property
+    def completion_id(self) -> str | None:
+        """The reply's completion id, once a payload has named it."""
+        return self._completion_id
+
     def observe(self, event: dict[str, Any]) -> None:
         """Take one streamed event."""
         self._observe(event, streamed_reasoning(event))

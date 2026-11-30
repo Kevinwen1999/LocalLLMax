@@ -49,6 +49,14 @@ llama-server has loaded its model, and 503 until then, naming each one as `ok`, 
 Studio's own server) still holds it. Stop it with `Stop-Process -Name llama-server`, or by
 stopping LM Studio's server, and run `up` again.
 
+The main llama-server generates one reply at a time, shared by every harness, so a request that
+arrives during another reply queues behind it. The proxy log then shows `waiting for the
+generation slot`, naming the waiting request's profile and the reply ahead of it
+(`holder_profile=`, `holder_completion=`, and `held_seconds=`, how long it has been generating),
+and later `got the generation slot after waiting` with `waited_seconds=`. A harness that seems
+stuck at "working" with such a line in the log is waiting its turn, often behind a long thinking
+reply or a harness's own background request (opencode's session titles, for one).
+
 ### Thinking levels
 
 Each profile has a default thinking level (`off`, `low`, `medium` or `high`), and a harness can
