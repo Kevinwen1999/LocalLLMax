@@ -4,16 +4,20 @@ queued request doesn't look like a hung one."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 import pytest
+from starlette.applications import Starlette
 
 from localllmax.slot import SLOT_WAIT_ENDED_LOG, SLOT_WAIT_GIVEN_UP_LOG, SLOT_WAIT_STARTED_LOG
-from tests.conftest import BASE_CONFIG, MANAGED_CONFIG, make_app, make_proxy
+from tests.conftest import BASE_CONFIG, MANAGED_CONFIG, client_for, make_app, make_proxy
 from tests.fakes import HELD_COMPLETION_ID, HeldEngine
-from tests.harness import DisconnectingClient
+from tests.harness import LeavingHarness
 
 # A second passthrough profile, so the log lines can tell the waiting request from the holder.
 TWO_PROFILES_CONFIG = BASE_CONFIG + """
@@ -102,86 +106,87 @@ async def test_every_request_queued_behind_a_generation_logs_its_wait(
     assert len(slot_lines(caplog, SLOT_WAIT_ENDED_LOG)) == 2
 
 
-async def test_a_queued_request_whose_client_leaves_gives_up_its_place_and_never_reaches_the_engine(
+@dataclass
+class Busy:
+    """A started proxy whose generation slot is held by a streamed reply still generating
+    (`first`), until `engine.release` is set."""
+
+    app: Starlette
+    proxy: httpx.AsyncClient
+    engine: HeldEngine
+    first: asyncio.Task[httpx.Response]
+
+    async def waiting_request(self, model: str) -> tuple[LeavingHarness, asyncio.Task[None]]:
+        """A request from a harness that can leave, sent and now waiting for the slot."""
+        harness = LeavingHarness(self.app, "/v1/chat/completions", chat(model))
+        request = asyncio.create_task(harness.send_request())
+        await asyncio.sleep(0.05)
+        return harness, request
+
+    async def finish_first(self) -> None:
+        self.engine.release.set()
+        assert (await asyncio.wait_for(self.first, timeout=2)).status_code == 200
+
+
+@contextlib.asynccontextmanager
+async def busy_proxy(tmp_path: Path, config: str = TWO_PROFILES_CONFIG) -> AsyncIterator[Busy]:
+    engine = HeldEngine()
+    async with make_app(tmp_path, engine.transport, config=config) as app, client_for(app) as proxy:
+        first = asyncio.create_task(proxy.post("/v1/chat/completions", json=chat("qwen3.8-passthrough", stream=True)))
+        await engine.holding.wait()
+        yield Busy(app, proxy, engine, first)
+
+
+async def test_a_waiting_request_whose_harness_leaves_gives_up_its_place_and_never_reaches_the_engine(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    engine = HeldEngine()
     caplog.set_level(logging.INFO, logger="localllmax")
 
-    async with make_app(tmp_path, engine.transport, config=TWO_PROFILES_CONFIG) as app:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as proxy:
-            first = asyncio.create_task(
-                proxy.post("/v1/chat/completions", json=chat("qwen3.8-passthrough", stream=True))
-            )
-            await engine.holding.wait()
-            leaving = DisconnectingClient(app, "/v1/chat/completions", chat("qwen3.8-other"))
-            queued = asyncio.create_task(leaving.send_request())
-            await asyncio.sleep(0.05)
+    async with busy_proxy(tmp_path) as busy:
+        harness, request = await busy.waiting_request("qwen3.8-other")
+        # The harness goes away as uvicorn reports it: a message, not a cancelled handler.
+        harness.leave()
+        await asyncio.wait_for(request, timeout=2)
+        await busy.finish_first()
 
-            # The client goes away as uvicorn reports it: a message, not a cancelled handler.
-            leaving.leave()
-            await asyncio.wait_for(queued, timeout=2)
-
-            engine.release.set()
-            assert (await first).status_code == 200
-
-    assert engine.generations == 1
+    assert busy.engine.generations == 1
+    assert harness.status == 499
     [gave_up] = slot_lines(caplog, SLOT_WAIT_GIVEN_UP_LOG)
     assert "profile=qwen3.8-other" in gave_up
     assert slot_lines(caplog, SLOT_WAIT_ENDED_LOG) == []
 
 
-async def test_a_request_queued_behind_one_whose_client_left_gets_the_slot_next(
+async def test_a_request_waiting_behind_one_whose_harness_left_gets_the_slot_next(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    engine = HeldEngine()
     caplog.set_level(logging.INFO, logger="localllmax")
 
-    async with make_app(tmp_path, engine.transport, config=TWO_PROFILES_CONFIG) as app:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as proxy:
-            first = asyncio.create_task(
-                proxy.post("/v1/chat/completions", json=chat("qwen3.8-passthrough", stream=True))
-            )
-            await engine.holding.wait()
-            leaving = DisconnectingClient(app, "/v1/chat/completions", chat("qwen3.8-other"))
-            queued = asyncio.create_task(leaving.send_request())
-            await asyncio.sleep(0.05)
-            behind = asyncio.create_task(proxy.post("/v1/chat/completions", json=chat("qwen3.8-passthrough")))
-            await asyncio.sleep(0.05)
-            leaving.leave()
-            await queued
+    async with busy_proxy(tmp_path) as busy:
+        harness, request = await busy.waiting_request("qwen3.8-other")
+        behind = asyncio.create_task(busy.proxy.post("/v1/chat/completions", json=chat("qwen3.8-passthrough")))
+        await asyncio.sleep(0.05)
+        harness.leave()
+        await asyncio.wait_for(request, timeout=2)
+        await busy.finish_first()
+        assert (await asyncio.wait_for(behind, timeout=2)).status_code == 200
 
-            engine.release.set()
-            responses = await asyncio.wait_for(asyncio.gather(first, behind), timeout=2)
-
-    assert [r.status_code for r in responses] == [200, 200]
-    # The first generation and the one queued behind the request that left; not that request's.
-    assert engine.generations == 2
+    # The first generation and the one waiting behind the request that left; not that request's.
+    assert busy.engine.generations == 2
     [got] = slot_lines(caplog, SLOT_WAIT_ENDED_LOG)
     assert "profile=qwen3.8-passthrough" in got
 
 
-async def test_a_managed_request_whose_client_left_while_queued_records_nothing(
+async def test_a_managed_request_whose_harness_left_while_it_waited_records_nothing(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    engine = HeldEngine()
     caplog.set_level(logging.INFO, logger="localllmax")
 
-    async with make_app(tmp_path, engine.transport, config=MANAGED_CONFIG) as app:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as proxy:
-            first = asyncio.create_task(
-                proxy.post("/v1/chat/completions", json=chat("qwen3.8-passthrough", stream=True))
-            )
-            await engine.holding.wait()
-            leaving = DisconnectingClient(app, "/v1/chat/completions", chat("qwen3.8-managed"))
-            queued = asyncio.create_task(leaving.send_request())
-            await asyncio.sleep(0.05)
-            leaving.leave()
-            await queued
-            engine.release.set()
-            await first
-
-            conversations = (await proxy.get("/admin/conversations")).json()["conversations"]
+    async with busy_proxy(tmp_path, MANAGED_CONFIG) as busy:
+        harness, request = await busy.waiting_request("qwen3.8-managed")
+        harness.leave()
+        await asyncio.wait_for(request, timeout=2)
+        await busy.finish_first()
+        conversations = (await busy.proxy.get("/admin/conversations")).json()["conversations"]
 
     assert conversations == []
     assert len(slot_lines(caplog, SLOT_WAIT_GIVEN_UP_LOG)) == 1

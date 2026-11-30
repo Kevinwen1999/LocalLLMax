@@ -73,17 +73,21 @@ async def make_proxy(
     """An HTTP client for a proxy configured with `config` (TOML text, or a Config built in the
     test), forwarding through `upstream_transport`. The proxy starts up and shuts down around
     it as `serve` runs it, which httpx's ASGI transport alone doesn't do."""
-    async with make_app(tmp_path, upstream_transport, config=config) as app:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
-            yield client
+    async with make_app(tmp_path, upstream_transport, config=config) as app, client_for(app) as client:
+        yield client
+
+
+def client_for(app: Starlette) -> httpx.AsyncClient:
+    """An HTTP client for a started app (see make_app)."""
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test")
 
 
 @contextlib.asynccontextmanager
 async def make_app(
     tmp_path: Path, upstream_transport: httpx.AsyncBaseTransport, *, config: str | Config = BASE_CONFIG
 ) -> AsyncIterator[Starlette]:
-    """The proxy's ASGI app, started up and shut down around the block, for a test that drives
-    it directly (as make_proxy's client can't: see tests/harness.py)."""
+    """The proxy's ASGI app, started up and shut down around the block, for a test that also
+    drives it directly, as a harness leaving mid-request needs (see tests/harness.py)."""
     app = create_app(
         config if isinstance(config, Config) else load_test_config(tmp_path, config),
         upstream_transport=upstream_transport,
