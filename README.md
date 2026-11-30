@@ -43,6 +43,12 @@ Point a harness at `http://127.0.0.1:4000/v1` (any API key) and pick a model fro
 Code style) use `http://127.0.0.1:4000` as their base URL and get `/v1/messages`, for
 passthrough profiles only. Server logs go to `logs/`.
 
+Point a harness's small model, the one it uses for its own requests such as session titles, at
+`qwen3.8-passthrough-fast` (in opencode: `"small_model": "localllmax/qwen3.8-passthrough-fast"`).
+It answers with thinking off, so a title takes seconds instead of holding up your request behind
+a long think, and as a passthrough profile it stores nothing. On a managed profile every title
+request would be kept as a conversation of its own.
+
 `curl http://127.0.0.1:4000/health` says when everything is ready. It answers 200 once every
 llama-server has loaded its model, and 503 until then, naming each one as `ok`, `loading` or
 `unreachable`. If `up` reports a port already in use, a llama-server from an earlier run (or LM
@@ -111,9 +117,17 @@ curl http://127.0.0.1:4000/admin/conversations                      # conversati
 curl http://127.0.0.1:4000/admin/conversations/<id>                 # one conversation, with its summary and core memory
 curl http://127.0.0.1:4000/admin/conversations/<id>/snapshots       # its summary and core memory after each compaction
 curl http://127.0.0.1:4000/admin/conversations/<id>/transcript      # its transcript
+curl -X DELETE http://127.0.0.1:4000/admin/conversations/<id>       # delete it and everything stored for it
 curl "http://127.0.0.1:4000/admin/search?q=sqlite"                 # transcript messages matching a full-text query
 curl -X POST http://127.0.0.1:4000/admin/background/wait            # wait until compaction and embedding have finished
 ```
+
+Deleting a conversation removes its transcript, snapshots, full-text index rows and embeddings.
+A conversation with branches is refused (409, naming them), since they share its history: delete
+the branches first. The delete waits for compaction and embedding in progress to finish, so
+none of it lands later in a new conversation given the same id. A reply generating meanwhile
+still reaches its harness but isn't recorded, and the proxy logs that; the harness's next turn
+starts a new conversation from its whole history.
 
 The global memory reaches every managed conversation after its system prompt. Editing it
 costs each conversation one full reprocess on its next turn.

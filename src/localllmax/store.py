@@ -164,6 +164,14 @@ class InvalidSearch(ValueError):
     """A full-text query that isn't valid FTS5 syntax."""
 
 
+class HasBranches(Exception):
+    """A conversation can't be deleted while other conversations branch from it."""
+
+    def __init__(self, branches: list[str]) -> None:
+        super().__init__(f"branched from by {', '.join(branches)}")
+        self.branches = branches
+
+
 @dataclass(frozen=True)
 class Snapshot:
     """The summary and core memory as they stood right after one compaction."""
@@ -429,6 +437,34 @@ class Store:
             )
             # The new messages, and a new branch's copies of its parent's, join the index.
             self._index_unindexed(conversation_id)
+
+    def delete(self, conversation_id: str) -> int:
+        """Delete the conversation and everything stored for it: its transcript, the messages'
+        full-text index rows and embeddings, and its snapshots. Returns how many transcript
+        messages went. A conversation that others branch from is refused (HasBranches): they
+        name it as their parent."""
+        with self._db:
+            branches = [
+                id_ for (id_,) in self._db.execute(
+                    "SELECT id FROM conversations WHERE parent_id = ? ORDER BY rowid", (conversation_id,)
+                )
+            ]
+            if branches:
+                raise HasBranches(branches)
+            keys = [
+                (key,)
+                for (key,) in self._db.execute(
+                    "SELECT id FROM message_keys WHERE conversation_id = ?", (conversation_id,)
+                )
+            ]
+            self._db.executemany("DELETE FROM transcript_fts WHERE rowid = ?", keys)
+            if self.has_vector_table:
+                self._db.executemany("DELETE FROM transcript_vec WHERE rowid = ?", keys)
+            self._db.execute("DELETE FROM message_keys WHERE conversation_id = ?", (conversation_id,))
+            messages = self._db.execute("DELETE FROM transcript WHERE conversation_id = ?", (conversation_id,)).rowcount
+            self._db.execute("DELETE FROM snapshots WHERE conversation_id = ?", (conversation_id,))
+            self._db.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+        return messages
 
     def compact(self, conversation_id: str, view: CompactedView, *, replacing: CompactedView) -> bool:
         """Give the conversation this view and save a snapshot of it. Refused (False) if another

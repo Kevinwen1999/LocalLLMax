@@ -1,6 +1,7 @@
 """The operator's admin API, on the proxy's own localhost listener: edit the global memory,
 inspect managed conversations (their branches, summaries, core memory, snapshots, transcripts,
-and how many of their messages are indexed and embedded), and search the full-text index."""
+and how many of their messages are indexed and embedded) or delete one, and search the
+full-text index."""
 
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from localllmax.background import BackgroundJobs
-from localllmax.store import InvalidSearch, Store
+from localllmax.store import HasBranches, InvalidSearch, Store
 
 # The most matches one search returns.
 SEARCH_LIMIT = 50
@@ -70,6 +71,27 @@ def admin_routes(store: Store, jobs: BackgroundJobs) -> list[Route]:
             return JSONResponse({"error": f"Invalid full-text query: {exc}"}, status_code=400)
         return JSONResponse({"matches": [m._asdict() for m in matches]})
 
+    async def delete_conversation(request: Request) -> JSONResponse:
+        conversation_id = request.path_params["conversation_id"]
+        # Compaction or embedding finishing after the delete could write into a new conversation
+        # given the same id, so the delete waits for background work to finish. Nothing awaits
+        # between that and the delete, so none can start in between. A turn generating
+        # meanwhile doesn't record into a conversation that is gone (see ManagedTurn).
+        await jobs.wait()
+        if store.conversation(conversation_id) is None:
+            return _no_conversation(conversation_id)
+        try:
+            messages = store.delete(conversation_id)
+        except HasBranches as exc:
+            return JSONResponse(
+                {
+                    "error": f"Conversation {conversation_id!r} has branches, which share its history:"
+                    f" {', '.join(exc.branches)}. Delete them first."
+                },
+                status_code=409,
+            )
+        return JSONResponse({"deleted": conversation_id, "messages": messages})
+
     async def get_transcript(request: Request) -> JSONResponse:
         conversation_id = request.path_params["conversation_id"]
         messages = store.transcript(conversation_id)
@@ -87,4 +109,5 @@ def admin_routes(store: Store, jobs: BackgroundJobs) -> list[Route]:
         Route("/admin/conversations/{conversation_id:path}/transcript", get_transcript, methods=["GET"]),
         Route("/admin/conversations/{conversation_id:path}/snapshots", get_snapshots, methods=["GET"]),
         Route("/admin/conversations/{conversation_id:path}", get_conversation, methods=["GET"]),
+        Route("/admin/conversations/{conversation_id:path}", delete_conversation, methods=["DELETE"]),
     ]
