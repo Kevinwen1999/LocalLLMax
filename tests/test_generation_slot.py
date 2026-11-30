@@ -14,7 +14,7 @@ import httpx
 import pytest
 from starlette.applications import Starlette
 
-from localllmax.slot import SLOT_WAIT_ENDED_LOG, SLOT_WAIT_GIVEN_UP_LOG, SLOT_WAIT_STARTED_LOG
+from localllmax.slot import SLOT_WAIT_ENDED_LOG, SLOT_WAIT_GIVEN_UP_LOG, SLOT_WAIT_STARTED_LOG, GenerationSlot
 from tests.conftest import BASE_CONFIG, MANAGED_CONFIG, client_for, make_app, make_proxy
 from tests.fakes import HELD_COMPLETION_ID, HeldEngine
 from tests.harness import LeavingHarness
@@ -237,3 +237,37 @@ async def test_a_request_given_up_while_waiting_leaves_the_slot_free_and_never_g
     [waiting] = slot_lines(caplog, SLOT_WAIT_STARTED_LOG)
     assert "profile=qwen3.8-other" in waiting
     assert slot_lines(caplog, SLOT_WAIT_ENDED_LOG) == []
+
+
+async def never_leaves() -> None:
+    await asyncio.Event().wait()
+
+
+# Driven on the slot itself: over HTTP a cancellation can't be timed to the event loop step.
+@pytest.mark.parametrize("steps", range(12))
+async def test_a_waiting_request_cancelled_as_the_slot_passes_to_it_never_leaves_the_slot_held_by_nobody(
+    steps: int,
+) -> None:
+    slot = GenerationSlot()
+    first = slot.hold("qwen3.8-passthrough")
+    assert await first.acquire(never_leaves)
+    waiting = slot.hold("qwen3.8-other")
+    request = asyncio.create_task(waiting.acquire(never_leaves))
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+    first.release()
+    # The cancellation lands this many event loop steps after the slot passes to the request.
+    for _ in range(steps):
+        await asyncio.sleep(0)
+    request.cancel()
+    try:
+        got = await request
+    except asyncio.CancelledError:
+        got = False
+    if got:
+        waiting.release()
+
+    # Either way, the slot is free for the next request.
+    later = slot.hold("qwen3.8-passthrough")
+    assert await asyncio.wait_for(later.acquire(never_leaves), timeout=1)
