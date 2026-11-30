@@ -149,7 +149,8 @@ def prepare_request(profile: Profile, thinking: ThinkingSettings, body: dict[str
     """A Chat Completions request as the engine should see it.
 
     Sampler defaults for the thinking level fill gaps. The thinking level travels as a
-    reasoning budget, or as `enable_thinking: false` when off. `reasoning_effort` is consumed
+    reasoning budget, or as `enable_thinking: false` when off. With an output cap, the budget
+    shrinks to leave the answer room within it; the cap itself is sent as is. `reasoning_effort` is consumed
     here, not forwarded: the Qwen3.8 template rejects most values and writes the rest into
     the system message, which would force a full reprocess whenever it changed (ADR 0002).
     The model name maps to the engine's. Nothing else changes.
@@ -174,7 +175,8 @@ def prepare_messages_request(profile: Profile, thinking: ThinkingSettings, body:
     harness picks a thinking level with `reasoning_effort`, then `thinking` (disabled is off;
     an enabled budget picks the smallest level that covers it), then `output_config.effort`.
     All three are consumed: the engine would turn them into its own budget or
-    `reasoning_effort`, bypassing the governor.
+    `reasoning_effort`, bypassing the governor. As on Chat Completions, the level's budget
+    shrinks to leave the answer room within `max_tokens`.
     """
     level = _messages_level(profile, thinking, body)
     cap = _output_cap(body, MESSAGES_CAP_FIELDS)

@@ -309,6 +309,35 @@ async def test_the_reasoning_budget_shrinks_to_leave_room_for_the_answer_within_
     assert "chat_template_kwargs" not in sent
 
 
+async def test_the_smaller_of_both_chat_completions_caps_sets_the_room_for_the_answer(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer
+) -> None:
+    engine.reply_json(COMPLETION)
+
+    await proxy.post(
+        "/v1/chat/completions",
+        json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "max_tokens": 32000, "max_completion_tokens": 4096},
+    )
+
+    [sent] = engine.requests
+    assert sent["reasoning_budget_tokens"] == 2048  # medium (4096), with half of 4096 kept for the answer
+
+
+async def test_with_thinking_off_an_output_cap_changes_nothing_sent_to_the_engine(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer
+) -> None:
+    engine.reply_json(COMPLETION)
+    engine.reply_json(COMPLETION)
+
+    request = {"model": "qwen3.8-passthrough", "messages": MESSAGES, "reasoning_effort": "none"}
+    await proxy.post("/v1/chat/completions", json=request)
+    await proxy.post("/v1/chat/completions", json={**request, "max_tokens": 1024})
+
+    uncapped, capped = engine.requests
+    assert capped == {**uncapped, "max_tokens": 1024}
+    assert "reasoning_budget_tokens" not in capped
+
+
 async def test_a_shrunk_reasoning_budget_is_logged_and_reaching_it_reports_the_shrunk_budget(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -56,8 +56,9 @@ class AnswerRoom:
     """How much of a harness's output cap is kept for the answer. The cap counts thinking too,
     so with thinking on, the reasoning budget shrinks to fit what the answer leaves."""
 
-    # The answer keeps this share of the cap, and never fewer than `min_answer_tokens`.
-    answer_room_fraction: float = 0.5
+    # The answer keeps this share of the cap (`answer_room_fraction` in the config), and never
+    # fewer than `min_answer_tokens`.
+    fraction: float = 0.5
     min_answer_tokens: int = 1024
     # A shrunk budget never goes below this: 256 is the smallest the runtime eval saw end cleanly.
     min_budget_tokens: int = 256
@@ -65,7 +66,7 @@ class AnswerRoom:
     def budget_within(self, level_budget: int, cap: int) -> int:
         """The level's budget, shrunk so the answer keeps its room within `cap`. Never more
         than the level's budget."""
-        room = max(self.min_answer_tokens, int(cap * self.answer_room_fraction))
+        room = max(self.min_answer_tokens, int(cap * self.fraction))
         return min(level_budget, max(self.min_budget_tokens, cap - room))
 
 
@@ -76,7 +77,7 @@ class ThinkingSettings:
     levels: dict[str, int]
     budget_message: str
     loop_detector: LoopDetectorSettings
-    answer_room: AnswerRoom = AnswerRoom()
+    answer_room: AnswerRoom
 
 # Passthrough: the harness's history reaches the model as sent. Managed: the proxy keeps the
 # conversation and builds each prompt from its transcript.
@@ -261,7 +262,7 @@ def _parse_thinking(raw: dict[str, Any]) -> ThinkingSettings:
 
 def _parse_answer_room(raw: dict[str, Any]) -> AnswerRoom:
     defaults = AnswerRoom()
-    fraction = raw.get("answer_room_fraction", defaults.answer_room_fraction)
+    fraction = raw.get("answer_room_fraction", defaults.fraction)
     if isinstance(fraction, bool) or not isinstance(fraction, int | float) or not 0 < fraction < 1:
         raise ValueError(f"thinking.answer_room_fraction must be a number between 0 and 1, not {fraction!r}")
     tokens = {}
@@ -270,7 +271,7 @@ def _parse_answer_room(raw: dict[str, Any]) -> AnswerRoom:
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"thinking.{key} must be a positive whole number of tokens, not {value!r}")
         tokens[key] = value
-    return AnswerRoom(answer_room_fraction=float(fraction), **tokens)
+    return AnswerRoom(fraction=float(fraction), **tokens)
 
 
 def _parse_profile(

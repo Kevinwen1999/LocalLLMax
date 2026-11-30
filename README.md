@@ -76,7 +76,8 @@ the answer gets about 4096 tokens. Every reply's usage log line shows the cap (`
 `none` when the harness sent none) and the finish reason. A reply that ends on the cap is
 logged as a warning naming the profile, the completion and how many of its tokens were
 thinking. When you see it, raise the harness's output limit (in opencode, the model's
-`limit.output`), or raise `answer_room_fraction` to trade thinking for answer length.
+`limit.output`), or raise `answer_room_fraction` to give the answer more room at the cost of
+thinking.
 
 ### Managed conversations
 
