@@ -43,6 +43,9 @@ class FakeLlamaServer:
     # Each input /v1/embeddings received, in order, and that endpoint's status (503: loading).
     embedded_inputs: list[str] = field(default_factory=list)
     embeddings_status: int = 200
+    # How many /v1/embeddings requests arrived, and how long each takes to answer.
+    embedding_requests: int = 0
+    embeddings_delay: float = 0.0
     # A request with an input containing this text fails with a 500, as llama-server fails a
     # request whose input is too large for it.
     refused_text: str | None = None
@@ -110,6 +113,8 @@ class FakeLlamaServer:
                                 status_code=self.embeddings_status)
         inputs = (await request.json())["input"]
         inputs = [inputs] if isinstance(inputs, str) else inputs
+        self.embedding_requests += 1
+        await asyncio.sleep(self.embeddings_delay)
         if self.refused_text is not None and any(self.refused_text in text for text in inputs):
             message = "input is too large to process. increase the physical batch size"
             return JSONResponse({"error": {"code": 500, "message": message, "type": "server_error"}}, status_code=500)

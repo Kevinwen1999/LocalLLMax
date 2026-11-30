@@ -111,6 +111,14 @@ upstream = "main"
 upstream_model = "qwen3.8-27b"
 default_thinking_level = "medium"
 
+# For a harness's own small requests, such as opencode's session titles (its `small_model`):
+# no thinking, so they come back in seconds, and passthrough, so nothing is stored.
+[profiles."qwen3.8-passthrough-fast"]
+kind = "passthrough"
+upstream = "main"
+upstream_model = "qwen3.8-27b"
+default_thinking_level = "off"
+
 # The proxy keeps these conversations itself: their transcripts, plus the global memory that
 # reaches every one of them. A harness names the conversation with an X-Conversation-Id header.
 [profiles."qwen3.8-managed"]

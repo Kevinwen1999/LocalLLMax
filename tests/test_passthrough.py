@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 
+from localllmax.config import load_config
 from tests.conftest import make_proxy
 from tests.fakes import FakeLlamaServer, parse_sse
 
@@ -362,3 +364,29 @@ async def test_models_lists_configured_profile_names(proxy: httpx.AsyncClient) -
     body = response.json()
     assert body["object"] == "list"
     assert [m["id"] for m in body["data"]] == ["qwen3.8-passthrough"]
+
+
+async def test_the_shipped_utility_profile_answers_without_thinking_and_records_nothing(
+    tmp_path: Path, engine: FakeLlamaServer
+) -> None:
+    # For a harness's own small requests (opencode's session titles): quick, and never stored.
+    shipped = load_config(Path("localllmax.toml"))
+    config = dataclasses.replace(shipped, store_path=tmp_path / "localllmax.db")
+    engine.reply_json(COMPLETION)
+
+    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=config) as proxy:
+        models = [m["id"] for m in (await proxy.get("/v1/models")).json()["data"]]
+        response = await proxy.post(
+            "/v1/chat/completions", json={"model": "qwen3.8-passthrough-fast", "messages": MESSAGES}
+        )
+        conversations = (await proxy.get("/admin/conversations")).json()["conversations"]
+
+    assert "qwen3.8-passthrough-fast" in models
+    assert response.status_code == 200
+    [sent] = engine.requests
+    assert sent["messages"] == MESSAGES
+    assert sent["chat_template_kwargs"]["enable_thinking"] is False
+    assert "reasoning_budget_tokens" not in sent
+    # Qwen's non-thinking sampler values.
+    assert (sent["temperature"], sent["top_p"], sent["presence_penalty"]) == (0.7, 0.8, 1.5)
+    assert conversations == []
