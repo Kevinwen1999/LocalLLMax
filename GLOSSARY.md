@@ -68,6 +68,10 @@ _Avoid_: reasoning mode, effort (except when naming a harness field: `reasoning_
 The most thinking tokens a thinking level allows in one reply. When it runs out, the model is nudged to stop thinking and answer.
 _Avoid_: thinking limit, max reasoning
 
+**Output cap**:
+The most tokens a harness lets one reply have (`max_tokens`, or `max_completion_tokens` on Chat Completions), thinking included.
+_Avoid_: max output, answer length
+
 **Thinking governor**:
 The part of the proxy that sets each request's thinking level and ends thinking early when the reasoning starts repeating itself.
 _Avoid_: reasoning controller, think limiter

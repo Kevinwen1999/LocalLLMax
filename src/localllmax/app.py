@@ -26,7 +26,7 @@ from localllmax.governor import InvalidRequest, ThinkingWatcher
 from localllmax.managed import ConversationMismatch, ManagedTurn, plan_turn
 from localllmax.sse import SseDecoder
 from localllmax.store import Store
-from localllmax.tokens import RENDERING_FIELDS
+from localllmax.tokens import RENDERING_FIELDS, count_text_tokens
 from localllmax.usage import UsageWatcher
 
 log = logging.getLogger("localllmax.proxy")
@@ -37,6 +37,8 @@ CONVERSATION_HEADER = "X-Conversation-Id"
 SHUTDOWN_GRACE_SECONDS = 30.0
 # How long /health waits on each llama-server (one busy generating still answers at once).
 HEALTH_TIMEOUT_SECONDS = 2.0
+# Tokenizing a capped reply's thinking for its warning; past this the count is logged as unknown.
+TOKENIZE_TIMEOUT_SECONDS = 5.0
 
 
 def upstream_unavailable(api: Api, url: str, exc: httpx.TransportError) -> JSONResponse:
@@ -185,7 +187,14 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             reply_headers[CONVERSATION_HEADER] = turn.conversation_id
 
         upstream_request = client.build_request("POST", f"{upstream_url}{api.path}", json=upstream_body)
-        usage = UsageWatcher(profile.name)
+        usage = UsageWatcher(profile.name, prepared)
+
+        async def count_tokens(text: str) -> int | None:
+            # Only sizes a warning, so it may never break or hold up the reply.
+            try:
+                return await count_text_tokens(client, upstream_url, text, timeout=TOKENIZE_TIMEOUT_SECONDS)
+            except (httpx.HTTPError, ValueError, KeyError):
+                return None
 
         if not body.get("stream"):
             try:
@@ -199,8 +208,8 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             if reply.status_code != 200:
                 return relay_engine_error(api, reply.status_code, reply.content)
             payload = reply.json()
-            usage.observe(payload)
-            usage.log()
+            usage.observe_completion(payload)
+            await usage.log(count_tokens)
             if prepared.thinking_on:
                 ThinkingWatcher(config.thinking, profile.name, prepared).observe_completion(payload)
             return Response(reply.content, media_type="application/json", headers=reply_headers)
@@ -250,12 +259,13 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                         if prepared.thinking_on and watcher.observe(event):
                             await end_thinking()
                     yield data
-                usage.log()
                 if turn is not None and turn.record_streamed():
                     after_recording(turn, upstream_url, upstream_body)
             finally:
                 await reply.aclose()
                 hold.release()
+            # Only once the reply is whole, and after the turn is recorded and the slot is free.
+            await usage.log(count_tokens)
 
         # The background release covers a client that disconnects before the relay starts.
         return StreamingResponse(

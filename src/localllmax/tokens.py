@@ -1,4 +1,4 @@
-"""Counting a request's tokens exactly, the way the engine will see them."""
+"""Counting tokens exactly, the way the engine will see them: a request's prompt, or any text."""
 
 from __future__ import annotations
 
@@ -18,6 +18,13 @@ async def count_prompt_tokens(client: httpx.AsyncClient, engine_url: str, body: 
     applied = await client.post(f"{engine_url}/apply-template", json=rendering)
     applied.raise_for_status()
     tokens = await client.post(f"{engine_url}/tokenize", json={"content": applied.json()["prompt"]})
+    tokens.raise_for_status()
+    return len(tokens.json()["tokens"])
+
+
+async def count_text_tokens(client: httpx.AsyncClient, engine_url: str, text: str, *, timeout: float) -> int:
+    """The tokens the engine's tokenizer gives this text, with no template or special tokens."""
+    tokens = await client.post(f"{engine_url}/tokenize", json={"content": text}, timeout=timeout)
     tokens.raise_for_status()
     return len(tokens.json()["tokens"])
 

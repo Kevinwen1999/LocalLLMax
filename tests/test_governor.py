@@ -9,7 +9,7 @@ import pytest
 
 from tests.conftest import BASE_CONFIG, make_proxy
 from tests.fakes import FakeLlamaServer, parse_sse
-from tests.samples import BUDGET_MESSAGE, LOOPING, VARIED
+from tests.samples import BUDGET_MESSAGE, FIVE_TOKEN_REASONING, LOOPING, VARIED
 
 MESSAGES: list[dict[str, Any]] = [{"role": "user", "content": "Why is the sky blue?"}]
 
@@ -109,7 +109,9 @@ async def test_streamed_thinking_requests_enable_reasoning_control(
     assert sent["reasoning_control"] is True
 
 
-def reasoning_stream(reasoning: list[str], answer: str, completion_id: str) -> list[dict[str, Any]]:
+def reasoning_stream(
+    reasoning: list[str], answer: str, completion_id: str, finish_reason: str = "stop"
+) -> list[dict[str, Any]]:
     def chunk(delta: dict[str, Any], finish: str | None = None) -> dict[str, Any]:
         return {
             "id": completion_id,
@@ -121,7 +123,7 @@ def reasoning_stream(reasoning: list[str], answer: str, completion_id: str) -> l
         chunk({"role": "assistant", "content": None}),
         *(chunk({"reasoning_content": r}) for r in reasoning),
         chunk({"content": answer}),
-        chunk({}, "stop"),
+        chunk({}, finish_reason),
     ]
 
 
@@ -213,6 +215,65 @@ async def test_reaching_the_budget_without_streaming_is_logged(
 
     [record] = [r for r in caplog.records if "thinking budget reached" in r.getMessage()]
     assert "completion=chatcmpl-budget2" in record.getMessage()
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_a_reply_that_ends_on_the_output_cap_logs_a_warning_with_its_thinking_tokens(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture, stream: bool
+) -> None:
+    if stream:
+        engine.reply_stream(reasoning_stream(FIVE_TOKEN_REASONING, "Rayleigh", "chatcmpl-cap", "length"))
+    else:
+        choice = COMPLETION["choices"][0]
+        message = {**choice["message"], "content": "Rayleigh", "reasoning_content": "".join(FIVE_TOKEN_REASONING)}
+        engine.reply_json({**COMPLETION, "id": "chatcmpl-cap", "choices": [{**choice, "finish_reason": "length", "message": message}]})
+    caplog.set_level(logging.INFO, logger="localllmax")
+
+    await proxy.post(
+        "/v1/chat/completions",
+        json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "max_tokens": 8192, "stream": stream},
+    )
+
+    [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "output cap" in warning
+    assert "profile=qwen3.8-passthrough" in warning
+    assert "completion=chatcmpl-cap" in warning
+    assert "max_tokens=8192" in warning
+    assert "thinking_tokens=5" in warning
+    assert "raise the harness's output limit" in warning
+
+
+async def test_a_reply_that_ends_on_the_output_cap_with_thinking_off_names_no_thinking_tokens(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    choice = COMPLETION["choices"][0]
+    engine.reply_json({**COMPLETION, "choices": [{**choice, "finish_reason": "length"}]})
+    caplog.set_level(logging.INFO, logger="localllmax")
+
+    await proxy.post(
+        "/v1/chat/completions",
+        json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "max_tokens": 64, "reasoning_effort": "none"},
+    )
+
+    [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "max_tokens=64" in warning
+    assert "thinking_tokens" not in warning
+    # The engine reported no token counts for this reply; its usage line still has the cap.
+    assert "no token counts reported max_tokens=64 finish_reason=length" in caplog.text
+
+
+async def test_a_reply_that_ends_on_its_own_logs_no_warning(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    engine.reply_stream(reasoning_stream(FIVE_TOKEN_REASONING, "Rayleigh scattering.", "chatcmpl-done"))
+    caplog.set_level(logging.INFO, logger="localllmax")
+
+    await proxy.post(
+        "/v1/chat/completions",
+        json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "max_tokens": 8192, "stream": True},
+    )
+
+    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
 
 
 async def test_a_loop_ended_by_the_governor_is_not_also_logged_as_budget_reached(

@@ -11,6 +11,8 @@ BUDGET_MESSAGE = (
 )
 
 LOOPING = ["Let me reconsider the problem again. "] * 15
+# Reasoning in two streamed pieces: five tokens to the fake engine's one-token-per-word tokenizer.
+FIVE_TOKEN_REASONING = ["Light scatters ", "off small molecules."]
 # Long enough (several thousand characters) to fill the loop detector's window, but never repeating.
 VARIED = [
     f"Step {i}: consider how the {w} of light at {i * 7} nm shifts once it meets air molecule {i * 13}. "

@@ -23,6 +23,19 @@ def reported_usage(payload: dict[str, Any]) -> dict[str, Any]:
     return usage if isinstance(usage, dict) else {}
 
 
+def finish_reason(payload: dict[str, Any]) -> str | None:
+    """Why the reply ended, if this payload says: Chat Completions' `finish_reason`, or Messages'
+    `stop_reason` (a stream sends it in `message_delta`)."""
+    if payload.get("type") == "message_delta":
+        delta = payload.get("delta")
+        found = delta.get("stop_reason") if isinstance(delta, dict) else None
+    elif "stop_reason" in payload:
+        found = payload["stop_reason"]
+    else:
+        found = first_choice(payload).get("finish_reason")
+    return found if isinstance(found, str) else None
+
+
 def _message(payload: dict[str, Any]) -> dict[str, Any]:
     """The reply itself: a Messages stream wraps it in `message_start`; everything else is flat."""
     if payload.get("type") == "message_start":
