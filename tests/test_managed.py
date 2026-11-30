@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from tests.conftest import MANAGED_CONFIG, make_proxy
 from tests.conversations import ASK, SYSTEM, completion, send, transcript
@@ -252,6 +254,23 @@ async def test_a_reply_that_ends_on_the_output_cap_is_still_recorded(
         "content": "Use SQL",
         "reasoning_content": "I should check the schema first.",
     }
+
+
+async def test_a_reply_on_the_output_cap_is_recorded_even_when_its_thinking_cannot_be_counted(
+    managed: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    engine.untokenizable_text = "the schema first."
+    stream = tool_call_stream()[:3]
+    stream.append({**stream[-1], "choices": [{"index": 0, "delta": {"content": "Use SQL"}, "finish_reason": "length"}]})
+    engine.reply_stream(stream)
+    caplog.set_level(logging.INFO, logger="localllmax")
+
+    response = await send(managed, "conv-1", [SYSTEM, ASK], stream=True, max_tokens=64)
+
+    assert response.status_code == 200
+    assert (await transcript(managed, "conv-1"))[-1]["content"] == "Use SQL"
+    [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "thinking_tokens=unknown" in warning
 
 
 async def test_harness_echo_differences_still_continue_the_conversation(

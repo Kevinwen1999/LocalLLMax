@@ -11,7 +11,7 @@ import pytest
 
 from tests.conftest import MANAGED_CONFIG, make_proxy
 from tests.fakes import FakeLlamaServer, sse
-from tests.samples import BUDGET_MESSAGE, ENGINE_OVERFLOW, LOOPING, VARIED
+from tests.samples import BUDGET_MESSAGE, ENGINE_OVERFLOW, FIVE_TOKEN_REASONING, LOOPING, VARIED
 
 MESSAGES: list[dict[str, Any]] = [{"role": "user", "content": "Why is the sky blue?"}]
 
@@ -416,8 +416,7 @@ async def test_the_usage_log_line_shows_the_output_cap_and_stop_reason_for_strea
 async def test_a_message_that_ends_on_the_output_cap_logs_a_warning_for_streamed_and_whole_messages(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # The fake engine's tokenizer gives one token per word.
-    engine.reply_stream(message_stream(["Light scatters ", "off small molecules."], message_id="m-s", stop_reason="max_tokens"))
+    engine.reply_stream(message_stream(FIVE_TOKEN_REASONING, message_id="m-s", stop_reason="max_tokens"))
     engine.reply_json({**MESSAGE, "id": "m-w", "stop_reason": "max_tokens"})
     caplog.set_level(logging.INFO, logger="localllmax")
 

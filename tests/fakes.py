@@ -46,6 +46,8 @@ class FakeLlamaServer:
     # A request with an input containing this text fails with a 500, as llama-server fails a
     # request whose input is too large for it.
     refused_text: str | None = None
+    # A /tokenize request whose content contains this text fails with a 500.
+    untokenizable_text: str | None = None
     # nomic-embed-text v1.5 gives 768 dimensions.
     embedding_dimensions: int = 768
     _in_flight: int = 0
@@ -96,7 +98,10 @@ class FakeLlamaServer:
 
     async def _tokenize(self, request: Request) -> Response:
         """One token per whitespace-separated word, so tests can size prompts by word count."""
-        return JSONResponse({"tokens": list(range(len((await request.json())["content"].split())))})
+        content = (await request.json())["content"]
+        if self.untokenizable_text is not None and self.untokenizable_text in content:
+            return JSONResponse({"error": {"code": 500, "message": "fake: tokenize failed"}}, status_code=500)
+        return JSONResponse({"tokens": list(range(len(content.split())))})
 
     async def _embeddings(self, request: Request) -> Response:
         """One unit vector per input, in the OpenAI format llama-server answers with."""

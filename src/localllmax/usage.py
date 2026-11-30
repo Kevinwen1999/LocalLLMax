@@ -7,8 +7,6 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-import httpx
-
 from localllmax.governor import PreparedRequest
 from localllmax.replies import completion_id, finish_reason, reported_usage, streamed_reasoning, whole_reasoning
 
@@ -19,7 +17,8 @@ ENDED_ON_CAP = frozenset({"length", "max_tokens"})
 
 CAP_REACHED_LOG = "reply ended on the output cap"
 
-TokenCounter = Callable[[str], Awaitable[int]]
+# Counts a text's tokens with the engine's tokenizer, or gives None if it can't.
+TokenCounter = Callable[[str], Awaitable[int | None]]
 
 
 class UsageWatcher:
@@ -74,7 +73,13 @@ class UsageWatcher:
 
     def _log_counts(self) -> None:
         if not self._usage and not self._timings:
-            log.info("profile=%s no token counts reported", self._profile_name)
+            log.info(
+                "profile=%s completion=%s no token counts reported max_tokens=%s finish_reason=%s",
+                self._profile_name,
+                self._completion_id,
+                _shown(self._prepared.output_cap),
+                _shown(self._finish_reason),
+            )
             return
         usage, timings = self._usage, self._timings
         details = usage.get("prompt_tokens_details") or {}
@@ -93,31 +98,26 @@ class UsageWatcher:
             cached,
             processed,
             completion,
-            self._logged_cap(),
-            self._finish_reason,
+            _shown(self._prepared.output_cap),
+            _shown(self._finish_reason),
         )
 
     async def _warn_cap_reached(self, count_tokens: TokenCounter) -> None:
         thinking = ""
         if self._prepared.thinking_on:
-            thinking = f" thinking_tokens={await self._thinking_tokens(count_tokens)}"
+            counted = await count_tokens("".join(self._reasoning)) if self._reasoning else 0
+            thinking = f" thinking_tokens={_shown(counted, missing='unknown')}"
         log.warning(
             "%s profile=%s completion=%s max_tokens=%s%s; raise the harness's output limit, which counts"
             " thinking as well as the answer",
             CAP_REACHED_LOG,
             self._profile_name,
             self._completion_id,
-            self._logged_cap(),
+            _shown(self._prepared.output_cap),
             thinking,
         )
 
-    async def _thinking_tokens(self, count_tokens: TokenCounter) -> int | str:
-        if not self._reasoning:
-            return 0
-        try:
-            return await count_tokens("".join(self._reasoning))
-        except httpx.HTTPError:
-            return "unknown"
 
-    def _logged_cap(self) -> int | str:
-        return "none" if self._prepared.output_cap is None else self._prepared.output_cap
+def _shown(value: int | str | None, *, missing: str = "none") -> int | str:
+    """A log field's value, with a word in place of a missing one."""
+    return missing if value is None else value

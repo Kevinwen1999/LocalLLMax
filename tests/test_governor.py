@@ -9,7 +9,7 @@ import pytest
 
 from tests.conftest import BASE_CONFIG, make_proxy
 from tests.fakes import FakeLlamaServer, parse_sse
-from tests.samples import BUDGET_MESSAGE, LOOPING, VARIED
+from tests.samples import BUDGET_MESSAGE, FIVE_TOKEN_REASONING, LOOPING, VARIED
 
 MESSAGES: list[dict[str, Any]] = [{"role": "user", "content": "Why is the sky blue?"}]
 
@@ -217,19 +217,15 @@ async def test_reaching_the_budget_without_streaming_is_logged(
     assert "completion=chatcmpl-budget2" in record.getMessage()
 
 
-# The fake engine's tokenizer gives one token per word: this reasoning is five tokens.
-CAPPED_REASONING = ["Light scatters ", "off small molecules."]
-
-
 @pytest.mark.parametrize("stream", [True, False])
 async def test_a_reply_that_ends_on_the_output_cap_logs_a_warning_with_its_thinking_tokens(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture, stream: bool
 ) -> None:
     if stream:
-        engine.reply_stream(reasoning_stream(CAPPED_REASONING, "Rayleigh", "chatcmpl-cap", "length"))
+        engine.reply_stream(reasoning_stream(FIVE_TOKEN_REASONING, "Rayleigh", "chatcmpl-cap", "length"))
     else:
         choice = COMPLETION["choices"][0]
-        message = {**choice["message"], "content": "Rayleigh", "reasoning_content": "".join(CAPPED_REASONING)}
+        message = {**choice["message"], "content": "Rayleigh", "reasoning_content": "".join(FIVE_TOKEN_REASONING)}
         engine.reply_json({**COMPLETION, "id": "chatcmpl-cap", "choices": [{**choice, "finish_reason": "length", "message": message}]})
     caplog.set_level(logging.INFO, logger="localllmax")
 
@@ -262,12 +258,14 @@ async def test_a_reply_that_ends_on_the_output_cap_with_thinking_off_names_no_th
     [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert "max_tokens=64" in warning
     assert "thinking_tokens" not in warning
+    # The engine reported no token counts for this reply; its usage line still has the cap.
+    assert "no token counts reported max_tokens=64 finish_reason=length" in caplog.text
 
 
 async def test_a_reply_that_ends_on_its_own_logs_no_warning(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
 ) -> None:
-    engine.reply_stream(reasoning_stream(CAPPED_REASONING, "Rayleigh scattering.", "chatcmpl-done"))
+    engine.reply_stream(reasoning_stream(FIVE_TOKEN_REASONING, "Rayleigh scattering.", "chatcmpl-done"))
     caplog.set_level(logging.INFO, logger="localllmax")
 
     await proxy.post(
