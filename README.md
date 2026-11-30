@@ -49,6 +49,21 @@ llama-server has loaded its model, and 503 until then, naming each one as `ok`, 
 Studio's own server) still holds it. Stop it with `Stop-Process -Name llama-server`, or by
 stopping LM Studio's server, and run `up` again.
 
+### Thinking levels
+
+Each profile has a default thinking level (`off`, `low`, `medium` or `high`), and a harness can
+pick another with `reasoning_effort` (Messages also takes `thinking` and `output_config.effort`).
+Each level is a reasoning budget in tokens, set under `[thinking.levels]` in `localllmax.toml`.
+When the budget runs out, the model is nudged to stop thinking and answer.
+
+A harness's **output cap** (`max_tokens`, or `max_completion_tokens` on Chat Completions)
+counts thinking as well as the answer. A cap the harness meant as "answer length" can run out
+partway through the answer: at `medium` (4096) with a cap of 8192, the answer gets only about
+4096 tokens. Every reply's usage log line shows the cap (`max_tokens=`, `none` when the
+harness sent none) and the finish reason. A reply that ends on the cap is logged as a warning
+naming the profile, the completion and how many of its tokens were thinking. When you see it,
+raise the harness's output limit (in opencode, the model's `limit.output`).
+
 ### Managed conversations
 
 With `qwen3.8-managed` (or `qwen3.8-fast`, the same with thinking off), the proxy keeps the

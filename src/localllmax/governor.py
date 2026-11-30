@@ -45,6 +45,8 @@ class PreparedRequest:
     body: dict[str, Any]
     level: str
     budget_tokens: int
+    # The most tokens the harness lets the reply have, thinking included, or None for no cap.
+    output_cap: int | None
 
     @property
     def thinking_on(self) -> bool:
@@ -57,6 +59,17 @@ ANTHROPIC_EFFORT_TO_LEVEL: dict[str, str] = {"low": "low", "medium": "medium", "
 # llama-server's Messages endpoint copies only these fields from the top level of a request;
 # any other engine field must travel under `extra_params`, or it is silently dropped.
 MESSAGES_TOP_LEVEL_FIELDS = frozenset({"temperature", "top_p", "top_k", "stream", "chat_template_kwargs", "id_slot"})
+
+
+# Where each API puts the harness's output cap: Chat Completions takes either field (the engine
+# stops at the smaller), Anthropic Messages only `max_tokens`.
+CHAT_COMPLETIONS_CAP_FIELDS = ("max_tokens", "max_completion_tokens")
+MESSAGES_CAP_FIELDS = ("max_tokens",)
+
+
+def _output_cap(body: dict[str, Any], fields: tuple[str, ...]) -> int | None:
+    caps = [v for f in fields if isinstance(v := body.get(f), int) and not isinstance(v, bool)]
+    return min(caps) if caps else None
 
 
 def _reasoning_effort_level(body: dict[str, Any]) -> str | None:
@@ -131,6 +144,7 @@ def prepare_request(profile: Profile, thinking: ThinkingSettings, body: dict[str
         body={**fields.apply(harness), "model": profile.upstream_model},
         level=level,
         budget_tokens=fields.budget_tokens,
+        output_cap=_output_cap(body, CHAT_COMPLETIONS_CAP_FIELDS),
     )
 
 
@@ -159,6 +173,7 @@ def prepare_messages_request(profile: Profile, thinking: ThinkingSettings, body:
         },
         level=level,
         budget_tokens=top_level.budget_tokens,
+        output_cap=_output_cap(body, MESSAGES_CAP_FIELDS),
     )
 
 

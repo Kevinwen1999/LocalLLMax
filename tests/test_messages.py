@@ -52,7 +52,9 @@ async def test_non_streamed_request_reaches_the_engine_messages_endpoint_and_ret
     assert sent["max_tokens"] == 1024
 
 
-def message_stream(thinking: list[str], *, message_id: str = "chatcmpl-7") -> list[dict[str, Any]]:
+def message_stream(
+    thinking: list[str], *, message_id: str = "chatcmpl-7", stop_reason: str = "tool_use"
+) -> list[dict[str, Any]]:
     """An Anthropic-format event stream shaped like llama-server's: thinking, then a tool call."""
     return [
         {
@@ -88,7 +90,7 @@ def message_stream(thinking: list[str], *, message_id: str = "chatcmpl-7") -> li
         {"type": "content_block_stop", "index": 1},
         {
             "type": "message_delta",
-            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
             "usage": {"output_tokens": 42},
         },
         {"type": "message_stop"},
@@ -391,6 +393,41 @@ async def test_token_counts_are_logged_for_streamed_and_whole_messages(
     # Anthropic's input_tokens excludes cache reads, so the prompt is the two together.
     assert "completion=m-s prompt_tokens=320 cached_tokens=300 processed_tokens=20 completion_tokens=42" in streamed
     assert "completion=m-w prompt_tokens=512 cached_tokens=500 processed_tokens=12 completion_tokens=9" in whole
+
+
+async def test_the_usage_log_line_shows_the_output_cap_and_stop_reason_for_streamed_and_whole_messages(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    engine.reply_stream(message_stream(["ok"], message_id="m-s"))
+    engine.reply_json({**MESSAGE, "id": "m-w", "stop_reason": "end_turn"})
+    caplog.set_level(logging.INFO, logger="localllmax")
+
+    request = {"model": "qwen3.8-passthrough", "max_tokens": 1024, "messages": MESSAGES}
+    await proxy.post("/v1/messages", json={**request, "stream": True})
+    await proxy.post("/v1/messages", json=request)
+
+    [streamed, whole] = [r.getMessage() for r in caplog.records if "completion_tokens=" in r.getMessage()]
+    assert "completion=m-s" in streamed
+    assert "max_tokens=1024 finish_reason=tool_use" in streamed
+    assert "completion=m-w" in whole
+    assert "max_tokens=1024 finish_reason=end_turn" in whole
+
+
+async def test_a_message_that_ends_on_the_output_cap_logs_a_warning_for_streamed_and_whole_messages(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The fake engine's tokenizer gives one token per word.
+    engine.reply_stream(message_stream(["Light scatters ", "off small molecules."], message_id="m-s", stop_reason="max_tokens"))
+    engine.reply_json({**MESSAGE, "id": "m-w", "stop_reason": "max_tokens"})
+    caplog.set_level(logging.INFO, logger="localllmax")
+
+    request = {"model": "qwen3.8-passthrough", "max_tokens": 2048, "messages": MESSAGES}
+    await proxy.post("/v1/messages", json={**request, "stream": True})
+    await proxy.post("/v1/messages", json=request)
+
+    [streamed, whole] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "completion=m-s max_tokens=2048 thinking_tokens=5" in streamed
+    assert "completion=m-w max_tokens=2048 thinking_tokens=4" in whole
 
 
 async def test_an_invalid_thinking_budget_gets_an_anthropic_invalid_request_error(

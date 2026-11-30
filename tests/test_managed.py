@@ -237,6 +237,23 @@ async def test_a_stream_that_breaks_off_is_not_recorded_and_the_turn_can_be_rese
     assert [m["role"] for m in await transcript(managed, "conv-1")] == ["system", "user", "assistant"]
 
 
+async def test_a_reply_that_ends_on_the_output_cap_is_still_recorded(
+    managed: httpx.AsyncClient, engine: FakeLlamaServer
+) -> None:
+    # The harness got the cut-off reply, so the transcript keeps it as sent.
+    stream = tool_call_stream()[:3]
+    stream.append({**stream[-1], "choices": [{"index": 0, "delta": {"content": "Use SQL"}, "finish_reason": "length"}]})
+    engine.reply_stream(stream)
+
+    await send(managed, "conv-1", [SYSTEM, ASK], stream=True, max_tokens=64)
+
+    assert (await transcript(managed, "conv-1"))[-1] == {
+        "role": "assistant",
+        "content": "Use SQL",
+        "reasoning_content": "I should check the schema first.",
+    }
+
+
 async def test_harness_echo_differences_still_continue_the_conversation(
     managed: httpx.AsyncClient, engine: FakeLlamaServer
 ) -> None:

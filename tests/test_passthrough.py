@@ -304,6 +304,36 @@ async def test_streamed_reply_with_only_engine_timings_still_logs_token_counts(
     ) in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("cap_fields", "logged_cap"),
+    [
+        ({"max_tokens": 8192}, "max_tokens=8192"),
+        ({"max_completion_tokens": 4096}, "max_tokens=4096"),
+        # The engine stops at whichever limit comes first.
+        ({"max_tokens": 8192, "max_completion_tokens": 2048}, "max_tokens=2048"),
+        ({}, "max_tokens=none"),
+    ],
+)
+async def test_the_usage_log_line_shows_the_output_cap_and_finish_reason(
+    proxy: httpx.AsyncClient,
+    engine: FakeLlamaServer,
+    caplog: pytest.LogCaptureFixture,
+    cap_fields: dict[str, int],
+    logged_cap: str,
+) -> None:
+    engine.reply_stream(STREAM)
+    engine.reply_json(COMPLETION)
+    caplog.set_level(logging.INFO, logger="localllmax")
+
+    request = {"model": "qwen3.8-passthrough", "messages": MESSAGES, **cap_fields}
+    await proxy.post("/v1/chat/completions", json={**request, "stream": True})
+    await proxy.post("/v1/chat/completions", json=request)
+
+    [streamed, whole] = [r.getMessage() for r in caplog.records if "completion_tokens=" in r.getMessage()]
+    assert f"completion_tokens=40 {logged_cap} finish_reason=tool_calls" in streamed
+    assert f"completion_tokens=12 {logged_cap} finish_reason=stop" in whole
+
+
 @pytest.mark.parametrize("stream", [False, True])
 async def test_unreachable_engine_returns_a_bad_gateway_error(tmp_path: Path, stream: bool) -> None:
     def refuse(request: httpx.Request) -> httpx.Response:

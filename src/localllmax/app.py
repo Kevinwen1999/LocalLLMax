@@ -26,7 +26,7 @@ from localllmax.governor import InvalidRequest, ThinkingWatcher
 from localllmax.managed import ConversationMismatch, ManagedTurn, plan_turn
 from localllmax.sse import SseDecoder
 from localllmax.store import Store
-from localllmax.tokens import RENDERING_FIELDS
+from localllmax.tokens import RENDERING_FIELDS, count_text_tokens
 from localllmax.usage import UsageWatcher
 
 log = logging.getLogger("localllmax.proxy")
@@ -185,7 +185,10 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             reply_headers[CONVERSATION_HEADER] = turn.conversation_id
 
         upstream_request = client.build_request("POST", f"{upstream_url}{api.path}", json=upstream_body)
-        usage = UsageWatcher(profile.name)
+        usage = UsageWatcher(profile.name, prepared)
+
+        async def count_tokens(text: str) -> int:
+            return await count_text_tokens(client, upstream_url, text)
 
         if not body.get("stream"):
             try:
@@ -199,8 +202,8 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             if reply.status_code != 200:
                 return relay_engine_error(api, reply.status_code, reply.content)
             payload = reply.json()
-            usage.observe(payload)
-            usage.log()
+            usage.observe_completion(payload)
+            await usage.log(count_tokens)
             if prepared.thinking_on:
                 ThinkingWatcher(config.thinking, profile.name, prepared).observe_completion(payload)
             return Response(reply.content, media_type="application/json", headers=reply_headers)
@@ -250,7 +253,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                         if prepared.thinking_on and watcher.observe(event):
                             await end_thinking()
                     yield data
-                usage.log()
+                await usage.log(count_tokens)
                 if turn is not None and turn.record_streamed():
                     after_recording(turn, upstream_url, upstream_body)
             finally:
