@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -11,6 +12,7 @@ from tests.compacting import (
     SUMMARY,
     add,
     compact_twice,
+    consolidate_reply,
     converse,
     delete,
     fold_reply,
@@ -159,3 +161,120 @@ async def test_facts_found_in_one_pass_are_shown_to_the_next(
     first, second = (request["messages"][-1]["content"] for request in worker.requests)
     assert question(1)["content"] in first and f"1. {SQLITE}" in second
     assert facts == [POSTGRES]
+
+
+CAPPED_CONFIG = COMPACTING_CONFIG + "core_memory_max_facts = 3\ncore_memory_target_facts = 2\n"
+FACTS = [f"Fact {k} about the storage layer." for k in range(1, 5)]
+
+
+async def test_core_memory_past_its_cap_is_consolidated_by_the_worker(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    worker.reply_json(fold_reply(SUMMARY, *map(add, FACTS)))  # 4 facts, past the cap of 3
+    worker.reply_json(consolidate_reply(FACTS[0], "Facts 2 to 4 cover the rest of the storage layer."))
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=CAPPED_CONFIG) as proxy:
+        conversation = await converse(proxy, engine, range(1, 5))
+        await wait_for_background(proxy)
+        facts = await core_memory(proxy, conversation)
+
+    assert facts == [FACTS[0], "Facts 2 to 4 cover the rest of the storage layer."]
+    consolidate = worker.requests[1]
+    assert all(fact in consolidate["messages"][-1]["content"] for fact in FACTS)
+    assert "at most 2 facts" in consolidate["messages"][0]["content"]
+
+
+WIDE_CAP_CONFIG = COMPACTING_CONFIG + "core_memory_max_facts = 10\ncore_memory_target_facts = 4\n"
+MANY_FACTS = [f"Fact {k} about the storage layer." for k in range(1, 13)]
+
+
+async def consolidated(tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer, *kept: str) -> dict[str, Any]:
+    """The conversation after a fold adds 12 facts (past the cap of 10) and the worker merges
+    them into `kept`, each time it is asked."""
+    for _ in range(2):
+        worker.reply_json(fold_reply(SUMMARY, *map(add, MANY_FACTS)))
+        for _ in range(3):
+            worker.reply_json(consolidate_reply(*kept))
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=WIDE_CAP_CONFIG) as proxy:
+        conversation = await converse(proxy, engine, range(1, 5))
+        await wait_for_background(proxy)
+        return await conversation_details(proxy, conversation)
+
+
+async def test_a_core_memory_merged_down_to_its_target_is_kept_however_many_facts_it_had(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    details = await consolidated(tmp_path, engine, worker, *MANY_FACTS[:4])  # 12 facts merged into 4
+
+    assert (details["summary"], details["core_memory"]) == (SUMMARY, MANY_FACTS[:4])
+
+
+async def test_a_consolidation_that_stops_short_of_the_target_but_within_the_cap_is_kept(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    details = await consolidated(tmp_path, engine, worker, *MANY_FACTS[:10])  # asked for 4, cap of 10
+
+    assert (details["summary"], details["core_memory"]) == (SUMMARY, MANY_FACTS[:10])
+
+
+async def test_a_consolidation_handed_back_past_the_cap_is_asked_for_again(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    worker.reply_json(fold_reply(SUMMARY, *map(add, MANY_FACTS)))
+    worker.reply_json(consolidate_reply(*MANY_FACTS))  # unshortened, as the real worker sometimes does
+    worker.reply_json(consolidate_reply(*MANY_FACTS[:4]))
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=WIDE_CAP_CONFIG) as proxy:
+        conversation = await converse(proxy, engine, range(1, 5))
+        await wait_for_background(proxy)
+        facts = await core_memory(proxy, conversation)
+
+    assert facts == MANY_FACTS[:4]
+
+
+async def test_a_core_memory_the_worker_cannot_bring_within_its_cap_counts_as_a_failed_fold(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    details = await consolidated(tmp_path, engine, worker, *MANY_FACTS[:11])
+
+    assert (details["summary"], details["core_memory"], details["compacted_through"]) == ("", [], 5)
+    assert len(worker.requests) == 8
+
+
+async def test_a_consolidation_that_would_wipe_core_memory_counts_as_a_failed_fold(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    details = await consolidated(tmp_path, engine, worker, MANY_FACTS[0])  # 1 left, under half the target of 4
+
+    assert (details["summary"], details["core_memory"], details["compacted_through"]) == ("", [], 5)
+    assert len(worker.requests) == 8
+
+
+async def test_a_fold_that_deletes_most_of_core_memory_a_little_per_pass_is_rejected(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    # Each question and answer is a pass of its own; the second compaction folds three turns.
+    config = COMPACTING_CONFIG + "compaction_fold_chars = 150\n"
+    worker.reply_json(fold_reply(SUMMARY, *map(add, FACTS)))
+    worker.reply_json(fold_reply(SUMMARY))
+    for _ in range(2):
+        worker.reply_json(fold_reply(SUMMARY + " Later.", delete(1)))  # 1 of 4
+        worker.reply_json(fold_reply(SUMMARY + " Later.", delete(1), delete(2)))  # 2 of the 3 left
+        worker.reply_json(fold_reply(SUMMARY + " Later."))
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=config) as proxy:
+        conversation = await compact_twice(proxy, engine)
+        details = await conversation_details(proxy, conversation)
+
+    assert (details["summary"], details["core_memory"], details["compacted_through"]) == (SUMMARY, FACTS, 11)
+    assert len(worker.requests) == 8
+
+
+async def test_a_fold_that_would_delete_most_of_core_memory_at_once_is_rejected(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    worker.reply_json(fold_reply(SUMMARY, *map(add, FACTS)))
+    for _ in range(2):
+        worker.reply_json(fold_reply(SUMMARY + " Later.", delete(1), delete(2), delete(3)))
+
+    conversation = await compact_twice(proxy, engine)
+
+    details = await conversation_details(proxy, conversation)
+    assert (details["summary"], details["core_memory"], details["compacted_through"]) == (SUMMARY, FACTS, 11)

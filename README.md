@@ -145,6 +145,21 @@ durable facts (names, decisions, constraints, preferences) from the turns it fol
 facts, updates a fact the conversation has changed and deletes one it retracted. Core memory
 sits in the system prompt between the global memory and the summary.
 
+The small worker doesn't keep to size limits it's told, so they are enforced:
+- **Summary:** a summary over `summary_budget_words` (600) goes back to the worker to be condensed.
+- **Core memory:** past `core_memory_max_facts` (25), it goes back to be merged down to
+  `core_memory_target_facts` (20). Anything within the cap is kept.
+- **Unshortened replies:** the worker sometimes hands a summary or core memory back unshortened,
+  so each of these passes gets up to 3 tries.
+- **Wipes:** a fold or merge that would delete more than half the facts, and at least 3, at once
+  is rejected. For a merge, half is measured against the target.
+- **Cut-off replies:** a worker reply cut off at `worker_max_tokens` (4,096) counts as failed.
+- **Failed folds:** a failed fold is tried once more. If it fails again, the oldest turns leave the
+  view anyway, with the summary and core memory as they were. The transcript still has them, and
+  the prompt never grows on towards the context limit.
+- **Unreachable worker:** if the worker can't be reached or refuses the request, nothing leaves the
+  view, and a later turn tries again.
+
 A branch of a compacted conversation starts from the parent's latest snapshot at or before the
 branch point, so it never inherits facts or summary from turns it doesn't share, and it
 compacts forward from there on its own. Its snapshots list starts with copies of the parent's

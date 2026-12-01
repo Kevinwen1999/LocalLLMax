@@ -32,6 +32,16 @@ def fold_reply(summary: str = SUMMARY, *changes: dict[str, Any]) -> dict[str, An
     return completion(json.dumps({"summary": summary, "changes": list(changes)}), "")
 
 
+def condense_reply(summary: str) -> dict[str, Any]:
+    """The worker's reply to a request to bring an over-long summary within its budget."""
+    return completion(json.dumps({"summary": summary}), "")
+
+
+def consolidate_reply(*facts: str) -> dict[str, Any]:
+    """The worker's reply to a request to bring core memory back under its cap."""
+    return completion(json.dumps({"facts": list(facts)}), "")
+
+
 def add(fact: str) -> dict[str, Any]:
     return {"action": "add", "id": 0, "fact": fact}
 

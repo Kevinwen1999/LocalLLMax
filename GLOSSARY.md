@@ -43,7 +43,7 @@ A single hand-editable block of facts about the user that reaches the model in e
 _Avoid_: profile (that word means something else here), about-me, persona
 
 **Compaction**:
-The occasional event in a managed conversation where the oldest turns leave the model's view, are folded into the conversation's summary and core memory, and lose their thinking. It is the only time the stable start of the prompt changes.
+The occasional event in a managed conversation where the oldest turns leave the model's view, are folded into the conversation's summary and core memory, and lose their thinking. When the worker can't fold them usefully, they leave the view all the same and the summary and core memory stay as they were. It is the only time the stable start of the prompt changes.
 _Avoid_: eviction (one part of compaction), cleanup, truncation
 
 **Transcript**:
