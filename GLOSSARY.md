@@ -62,6 +62,24 @@ _Avoid_: vector (except for the sqlite-vec table that holds the second copy), en
 A saved copy of a conversation's summary and core memory as they stood right after one compaction. A branch starts from the latest snapshot taken at or before its branch point.
 _Avoid_: checkpoint (that word means the inference engine's cache checkpoints), backup
 
+## Retrieval
+
+**Retrieval**:
+In a managed conversation, the proxy on its own bringing parts of the transcript that compaction has taken out of the model's view back into a turn. It searches only the conversation's own transcript.
+_Avoid_: recall, RAG, memory search
+
+**Retrieved snippet**:
+One piece of out-of-view transcript that retrieval brought back, carried in a turn's user message. It stays with that message, unchanged, until compaction folds the message away.
+_Avoid_: chunk, context, hit (except for a search result before it is chosen)
+
+**Lookup tool**:
+A tool the proxy offers the model in managed conversations and answers itself, so the model can search the out-of-view transcript when it chooses to. The harness never sees the tool's calls or results.
+_Avoid_: recall tool, search tool, memory tool
+
+**Recall**:
+How much of a conversation the model can still answer about correctly, as the recall eval measures it.
+_Avoid_: for retrieval or the lookup tool
+
 ## Thinking
 
 **Thinking level**:
