@@ -12,6 +12,7 @@ from tests.compacting import (
     SUMMARY,
     answer,
     compact_twice,
+    condense_reply,
     converse,
     fold_reply,
     question,
@@ -152,22 +153,159 @@ async def test_a_prompt_past_the_trigger_is_answered_not_refused(
     assert worker.requests == []
 
 
-async def test_a_summary_the_worker_cannot_write_leaves_the_conversation_as_it_was(
+async def test_a_fold_the_worker_gets_wrong_is_tried_again_at_once(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
     worker.reply_json(completion("not json", ""))
     worker.reply_json(fold_reply(SUMMARY))
     conversation = await converse(proxy, engine, range(1, 5))
     await wait_for_background(proxy)
+
+    details = await conversation_details(proxy, conversation)
+    assert (details["summary"], details["compacted_through"]) == (SUMMARY, 5)
+    assert len(worker.requests) == 2
+
+
+def cut_off(reply: dict[str, Any]) -> dict[str, Any]:
+    """The worker's reply, as if it had run into its token limit."""
+    reply["choices"][0]["finish_reason"] = "length"
+    return reply
+
+
+async def test_a_fold_cut_off_at_the_workers_token_limit_is_tried_again_even_if_it_parses(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    worker.reply_json(cut_off(fold_reply("The user is designing the")))
+    worker.reply_json(fold_reply(SUMMARY))
+    conversation = await converse(proxy, engine, range(1, 5))
+    await wait_for_background(proxy)
+
+    assert (await conversation_details(proxy, conversation))["summary"] == SUMMARY
+    assert worker.requests[0]["max_tokens"] == 4096
+
+
+async def test_the_workers_token_limit_is_configurable(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    worker.reply_json(fold_reply(SUMMARY))
+    config = COMPACTING_CONFIG + "worker_max_tokens = 3000\n"
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=config) as proxy:
+        await converse(proxy, engine, range(1, 5))
+        await wait_for_background(proxy)
+
+    assert worker.requests[0]["max_tokens"] == 3000
+
+
+BUDGET_CONFIG = COMPACTING_CONFIG + "summary_budget_words = 5\n"
+CONDENSED = "Designing a CLI's storage."
+
+
+async def test_a_summary_over_its_budget_is_condensed_by_the_worker(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    worker.reply_json(fold_reply(SUMMARY))  # 10 words, over the budget of 5
+    worker.reply_json(condense_reply(CONDENSED))
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=BUDGET_CONFIG) as proxy:
+        conversation = await converse(proxy, engine, range(1, 5))
+        await wait_for_background(proxy)
+        details = await conversation_details(proxy, conversation)
+
+    assert details["summary"] == CONDENSED
+    condense = worker.requests[1]
+    assert SUMMARY in condense["messages"][-1]["content"]
+    assert "5 words" in condense["messages"][0]["content"]
+
+
+async def test_a_condensed_summary_handed_back_unshortened_is_asked_for_again(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    worker.reply_json(fold_reply(SUMMARY))
+    worker.reply_json(condense_reply(SUMMARY))  # the real worker does this about one try in four
+    worker.reply_json(condense_reply(CONDENSED))
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=BUDGET_CONFIG) as proxy:
+        conversation = await converse(proxy, engine, range(1, 5))
+        await wait_for_background(proxy)
+        details = await conversation_details(proxy, conversation)
+
+    assert details["summary"] == CONDENSED
+    assert len(worker.requests) == 3
+    # A try with the same input and temperature tends to come back the same.
+    assert worker.requests[2]["temperature"] > worker.requests[1]["temperature"]
+
+
+async def test_only_the_folds_final_summary_must_be_within_budget(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    # Each question and answer is a pass of its own.
+    config = BUDGET_CONFIG + "compaction_fold_chars = 150\n"
+    worker.reply_json(fold_reply(SUMMARY))
+    for _ in range(3):
+        worker.reply_json(condense_reply(SUMMARY))  # the first pass's summary won't condense
+    worker.reply_json(fold_reply(CONDENSED))  # but the second pass's is within budget
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=config) as proxy:
+        conversation = await converse(proxy, engine, range(1, 5))
+        await wait_for_background(proxy)
+        details = await conversation_details(proxy, conversation)
+
+    assert details["summary"] == CONDENSED
+
+
+async def test_a_summary_the_worker_cannot_bring_within_budget_counts_as_a_failed_fold(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    for _ in range(2):
+        worker.reply_json(fold_reply(SUMMARY))
+        for _ in range(3):
+            worker.reply_json(condense_reply(SUMMARY + " Still too long."))
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=BUDGET_CONFIG) as proxy:
+        conversation = await converse(proxy, engine, range(1, 5))
+        await wait_for_background(proxy)
+        details = await conversation_details(proxy, conversation)
+
+    assert (details["summary"], details["compacted_through"]) == ("", 5)
+    assert len(worker.requests) == 8
+
+
+async def test_an_unreachable_worker_leaves_the_turns_in_view_for_a_later_turn(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    # Nothing is wrong with the conversation, so its turns aren't dropped unfolded.
+    worker.reply_json({"error": {"message": "Loading model"}}, status=503)
+    conversation = await converse(proxy, engine, range(1, 5))
+    await wait_for_background(proxy)
     unchanged = await conversation_details(proxy, conversation)
+    worker.reply_json(fold_reply(SUMMARY))
 
     await converse(proxy, engine, range(5, 6))
     await wait_for_background(proxy)
 
     assert (unchanged["summary"], unchanged["compacted_through"]) == ("", 0)
-    assert engine.requests[4]["messages"][1] == question(1)  # still in view
-    # The next turn tries again, and succeeds.
+    assert len(worker.requests) == 2  # no immediate retry against a worker that isn't there
     assert (await conversation_details(proxy, conversation))["summary"] == SUMMARY
+
+
+async def test_a_fold_that_fails_twice_still_takes_the_turns_out_of_view(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    worker.reply_json(fold_reply(SUMMARY))
+    conversation = await converse(proxy, engine, range(1, 5))
+    await wait_for_background(proxy)
+    worker.reply_json(completion("not json", ""))
+    worker.reply_json(cut_off(completion('{"summary": "cut off', "")))
+
+    await converse(proxy, engine, range(5, 7))
+    await wait_for_background(proxy)
+    await converse(proxy, engine, range(7, 8))
+
+    # The summary and core memory stay as they were; the turns leave the view all the same, so
+    # the prompt is back near the target instead of growing on.
+    details = await conversation_details(proxy, conversation)
+    assert (details["summary"], details["compacted_through"]) == (SUMMARY, 11)
+    prompt = engine.requests[-1]["messages"]
+    assert prompt[1] == question(6)
+    assert words(prompt) < 120
+    assert len(worker.requests) == 3
+    assert "could not fold" in caplog.text and "out of view without folding" in caplog.text
 
 
 async def test_a_long_agent_turn_is_compacted_between_steps_keeping_its_request_in_view(

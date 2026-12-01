@@ -98,6 +98,16 @@ class ManagedSettings:
     # How much transcript text the worker folds into the summary in one pass; more takes several
     # passes. 24,000 characters (about 6K tokens) leaves room in the worker's 16K context.
     compaction_fold_chars: int = 24000
+    # The most tokens one worker reply may have. A fold rewrites the whole summary, so this
+    # leaves room above what a summary within its budget needs.
+    worker_max_tokens: int = 4096
+    # The summary's size. A small worker ignores the limit in its instructions, so a longer
+    # summary is condensed by a second worker pass.
+    summary_budget_words: int = 600
+    # Core memory past `core_memory_max_facts` is merged by a worker pass down to at most
+    # `core_memory_target_facts`.
+    core_memory_max_facts: int = 25
+    core_memory_target_facts: int = 20
     # The upstream (llama-server with --embeddings) that embeds every transcript message for
     # v2 retrieval. Optional: without it, messages are full-text indexed but not embedded.
     embedding_upstream: str = "embeddings"

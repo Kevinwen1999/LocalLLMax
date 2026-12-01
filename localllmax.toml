@@ -74,6 +74,13 @@ compaction_target_tokens = 16384
 compaction_upstream = "worker"
 # Transcript text the worker folds in one pass (it has a 16K context); more takes several passes.
 compaction_fold_chars = 24000
+# Limits the worker is held to (it ignores the ones in its instructions): a longer summary is
+# condensed, a core memory past its cap is merged down to the target, and a worker reply cut
+# off at worker_max_tokens counts as failed.
+summary_budget_words = 600
+core_memory_max_facts = 25
+core_memory_target_facts = 20
+worker_max_tokens = 4096
 # The upstream that embeds every transcript message after the reply, for retrieval in v2.
 # Optional: without it, messages are only full-text indexed.
 embedding_upstream = "embeddings"

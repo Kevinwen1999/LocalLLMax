@@ -5,8 +5,12 @@ the trigger, it removes the oldest messages from the model's view until the prom
 target, has the worker model fold them (without their thinking) into the conversation's
 summary and core memory, and saves a snapshot. For each durable fact in the removed messages,
 the worker decides whether to add it to core memory, update the fact it changes, or delete one
-it retracts. The transcript keeps every message word for word; only the point where the
-model's view starts moves. The new layout takes effect from the next request, which
+it retracts. A small worker ignores the size limits it is told, so a summary over its budget is
+condensed and a core memory past its cap is merged, by further worker passes. If the worker's
+fold is unusable twice, the messages leave the view anyway, with the summary and core memory
+as they were (issue #40); if the worker can't be reached, compaction waits for a later turn.
+The transcript keeps every message word for word; only the point where the model's view
+starts moves. The new layout takes effect from the next request, which
 pays one full reprocess (ADR 0002). The harness never waits on any of this.
 """
 
@@ -55,7 +59,7 @@ summary: the summary so far with the messages folded in. Keep what the assistant
 the user's goals and requirements, decisions made and why, facts established, names, file paths, \
 commands and code identifiers, and anything still open or promised. Where the messages change an \
 earlier fact or decision, keep only the new one. Drop pleasantries and anything superseded. Write \
-compact prose or bullet points, at most about 400 words.
+compact prose or bullet points, at most about {budget} words.
 
 changes: your changes to the core memory, the short list of durable facts the assistant must never \
 forget: names, decisions, constraints and the user's preferences, each in one short sentence. Code \
@@ -70,13 +74,63 @@ that contradicts one already in core memory: update that one instead.
 don't update it to say it no longer applies.
 Give each numbered fact at most one change: to change a fact, update it; don't delete it as well. \
 Leave out facts core memory already has and passing details. Return no changes if nothing durable \
-changed. Keep core memory to at most about 20 facts."""
+changed. Keep core memory to at most about {target} facts."""
+
+CONDENSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"summary": {"type": "string"}},
+    "required": ["summary"],
+    "additionalProperties": False,
+}
+
+CONDENSE_INSTRUCTIONS = """You are given the summary of the earlier part of a long conversation between a \
+user and an AI assistant. It has grown too long. Rewrite it at about half its current length, \
+and in no more than {budget} words. Keep \
+what the assistant will need later: the user's goals and requirements, decisions made, names, \
+numbers, dates, file paths and code identifiers, and anything still open or promised. Prefer \
+specific facts over general description, and later facts over earlier ones they replaced. Drop \
+repetition and anything superseded."""
+
+CONSOLIDATE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"facts": {"type": "array", "items": {"type": "string"}}},
+    "required": ["facts"],
+    "additionalProperties": False,
+}
+
+CONSOLIDATE_INSTRUCTIONS = """You are given the core memory of a long conversation between a user and an AI \
+assistant: numbered durable facts the assistant must never forget. It has grown too long. Return \
+it as at most {target} facts, each in one short sentence. Merge facts about the same thing into \
+one, drop facts that are passing details or that a later fact replaced, and keep names, \
+decisions, constraints, numbers, dates and the user's preferences. Never drop a fact just to \
+save room if it is still true and durable: merge it instead."""
+
+class WorkerTask(NamedTuple):
+    """One kind of job for the worker: its name, its instructions (with `{budget}` and
+    `{target}` to fill in) and the JSON schema its reply must follow."""
+
+    name: str
+    instructions: str
+    schema: dict[str, Any]
+
+
+FOLD = WorkerTask("fold", FOLD_INSTRUCTIONS, FOLD_SCHEMA)
+CONDENSE = WorkerTask("condense", CONDENSE_INSTRUCTIONS, CONDENSE_SCHEMA)
+CONSOLIDATE = WorkerTask("consolidate", CONSOLIDATE_INSTRUCTIONS, CONSOLIDATE_SCHEMA)
+
+
+class WorkerUnavailable(Exception):
+    """The worker couldn't be reached, or refused the request: nothing is wrong with the
+    conversation, so compaction waits for a later turn rather than giving up on the fold."""
+
 
 # Tool results can be huge; the summary needs their gist, not every byte.
 MAX_CHARS_PER_MESSAGE = 4000
-FOLD_MAX_TOKENS = 2000
-# A fold that takes longer than this has failed; the next turn tries again.
+# A worker reply that takes longer than this counts as the worker being unavailable.
 WORKER_TIMEOUT_SECONDS = 300.0
+# The real worker, asked to shorten a summary or core memory, sometimes hands it back
+# unshortened (about one try in four); a few tries make that rare.
+SHORTEN_ATTEMPTS = 3
 
 
 class Compactor:
@@ -122,8 +176,26 @@ class Compactor:
         through = cuts[low]
         removed = stored[cuts[0]:through]
 
-        folded = await self._fold(current, removed)
+        try:
+            folded = await self._fold(current, removed)
+            if folded is None:
+                log.warning("the worker could not fold conversation %s; trying once more", conversation_id)
+                folded = await self._fold(current, removed)
+        except WorkerUnavailable as exc:
+            log.warning("the worker is unavailable (%r); conversation %s is compacted on a later turn", exc, conversation_id)
+            return
         if folded is None:
+            # The worker answered but its fold is unusable, twice. The transcript still has
+            # every word, and the prompt must not grow on towards the context limit, so the
+            # turns leave the view all the same (issue #40).
+            if self._store.compact(conversation_id, replace(current, through=through), replacing=current):
+                log.warning(
+                    "conversation %s: %d messages taken out of view without folding; the summary and "
+                    "core memory are as they were; prompt was %d tokens",
+                    conversation_id,
+                    len(removed),
+                    before,
+                )
             return
         if self._store.compact(conversation_id, replace(folded, through=through), replacing=current):
             log.info(
@@ -135,49 +207,133 @@ class Compactor:
 
     async def _fold(self, view: CompactedView, removed: list[dict[str, Any]]) -> CompactedView | None:
         """The summary and core memory with the removed messages folded in, in as many passes
-        as the worker's context needs; None if the worker couldn't fold one of them."""
+        as the worker's context needs; None if the worker's fold is unusable. Raises
+        WorkerUnavailable if the worker can't be reached."""
+        start, deleted = len(view.core_memory), 0
+        budget, cap = self._settings.summary_budget_words, self._settings.core_memory_max_facts
         for chunk in _chunks(_as_text(removed), self._settings.compaction_fold_chars):
-            folded = await self._fold_pass(view, chunk)
-            if folded is None:
+            passed = await self._fold_pass(view, chunk)
+            if passed is None:
                 return None
-            view = folded
+            view, deleted_now = passed
+            deleted += deleted_now
+            # Shortened after every pass, so the next pass's input stays small; but only the
+            # final result has to be within the limits.
+            if _words(view.summary) > budget:
+                view = await self._condense(view) or view
+            if len(view.core_memory) > cap:
+                view = await self._consolidate(view) or view
+        if _words(view.summary) > _about(budget):
+            log.warning("the folded summary is %d words, over its budget of %d", _words(view.summary), budget)
+            return None
+        if len(view.core_memory) > cap:
+            log.warning("the folded core memory has %d facts, past its cap of %d", len(view.core_memory), cap)
+            return None
+        # One compaction is "at once", however many passes it takes.
+        if _wipes(start, start - deleted):
+            log.warning("rejecting a fold that would delete %d of %d core memory facts at once", deleted, start)
+            return None
         return view
 
-    async def _fold_pass(self, view: CompactedView, messages_text: str) -> CompactedView | None:
-        numbered = "\n".join(f"{number}. {fact}" for number, fact in enumerate(view.core_memory, start=1))
+    async def _ask_worker(self, task: WorkerTask, content: str, *, attempt: int = 1) -> dict[str, Any] | None:
+        """The worker's reply to one task, or None (logged) if the reply is unusable: cut off,
+        not JSON, or not an object. Raises WorkerUnavailable if the worker can't be reached.
+        A later attempt samples more freely, as the same input at the same temperature tends
+        to come back the same."""
+        instructions = task.instructions.replace("{budget}", str(self._settings.summary_budget_words)).replace(
+            "{target}", str(self._settings.core_memory_target_facts)
+        )
         request = {
-            "messages": [
-                {"role": "system", "content": FOLD_INSTRUCTIONS},
-                {
-                    "role": "user",
-                    "content": f"Summary so far:\n{view.summary.strip() or '(none yet)'}\n\n"
-                    f"Core memory so far:\n{numbered or '(none yet)'}\n\n"
-                    f"Messages to fold in:\n{messages_text}",
-                },
-            ],
-            "response_format": {"type": "json_schema", "json_schema": {"name": "fold", "schema": FOLD_SCHEMA}},
+            "messages": [{"role": "system", "content": instructions}, {"role": "user", "content": content}],
+            "response_format": {"type": "json_schema", "json_schema": {"name": task.name, "schema": task.schema}},
             "chat_template_kwargs": {"enable_thinking": False},
-            "temperature": 0.3,
-            "max_tokens": FOLD_MAX_TOKENS,
+            "temperature": 0.3 if attempt == 1 else 0.8,
+            "max_tokens": self._settings.worker_max_tokens,
         }
         try:
             reply = await self._client.post(
                 f"{self._worker_url}/v1/chat/completions", json=request, timeout=WORKER_TIMEOUT_SECONDS
             )
             reply.raise_for_status()
-            folded = json.loads(reply.json()["choices"][0]["message"]["content"])
-            summary, changes = folded["summary"], folded["changes"]
-        except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
-            log.warning("the worker could not fold the messages; compaction skipped until the next turn: %r", exc)
+        except httpx.HTTPError as exc:
+            raise WorkerUnavailable(exc) from exc
+        try:
+            choice = reply.json()["choices"][0]
+            if choice.get("finish_reason") == "length":
+                log.warning("the worker's %s was cut off at %d tokens", task.name, self._settings.worker_max_tokens)
+                return None
+            parsed = json.loads(choice["message"]["content"])
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            log.warning("the worker's %s was not usable: %r", task.name, exc)
             return None
+        if not isinstance(parsed, dict):
+            log.warning("the worker's %s was not a JSON object: %r", task.name, parsed)
+            return None
+        return parsed
+
+    async def _condense(self, view: CompactedView) -> CompactedView | None:
+        """The view with its summary brought within budget by the worker; None if it couldn't."""
+        budget = self._settings.summary_budget_words
+        for attempt in range(1, SHORTEN_ATTEMPTS + 1):
+            log.info("condensing a summary of %d words to its budget of %d (try %d)", _words(view.summary), budget, attempt)
+            reply = await self._ask_worker(CONDENSE, view.summary, attempt=attempt)
+            summary = reply.get("summary") if reply is not None else None
+            if not isinstance(summary, str) or not summary.strip():
+                log.warning("the worker's condensed summary was missing or empty")
+            elif _words(summary) > _about(budget):
+                log.warning("the condensed summary is still %d words, over its budget of %d", _words(summary), budget)
+            else:
+                return replace(view, summary=summary.strip())
+        return None
+
+    async def _consolidate(self, view: CompactedView) -> CompactedView | None:
+        """The view with its core memory merged to within its cap by the worker; None if it
+        couldn't, or if it would drop most of the facts at once."""
+        before, cap, target = len(view.core_memory), self._settings.core_memory_max_facts, self._settings.core_memory_target_facts
+        for attempt in range(1, SHORTEN_ATTEMPTS + 1):
+            log.info("consolidating a core memory of %d facts to at most %d (try %d)", before, target, attempt)
+            reply = await self._ask_worker(CONSOLIDATE, _numbered(view.core_memory), attempt=attempt)
+            raw = reply.get("facts") if reply is not None else None
+            if not isinstance(raw, list):
+                log.warning("the worker's consolidated core memory was not a list of facts")
+                continue
+            facts = tuple(dict.fromkeys(fact.strip() for fact in raw if isinstance(fact, str) and fact.strip()))
+            # The worker is asked for the target; anything within the cap will do.
+            if len(facts) > cap:
+                log.warning("the consolidated core memory still has %d facts, past its cap of %d", len(facts), cap)
+            # Merging is meant to remove facts, so a wipe is measured against the target, not
+            # the size it started from.
+            elif _wipes(min(before, target), len(facts)):
+                log.warning("rejecting a consolidation that leaves %d of %d facts", len(facts), before)
+            else:
+                return replace(view, core_memory=facts)
+        return None
+
+    async def _fold_pass(self, view: CompactedView, messages_text: str) -> tuple[CompactedView, int] | None:
+        """One pass of the fold, and how many core memory facts it deleted outright; None if
+        the worker's reply is unusable."""
+        content = (
+            f"Summary so far:\n{view.summary.strip() or '(none yet)'}\n\n"
+            f"Core memory so far:\n{_numbered(view.core_memory) or '(none yet)'}\n\n"
+            f"Messages to fold in:\n{messages_text}"
+        )
+        folded = await self._ask_worker(FOLD, content)
+        if folded is None:
+            return None
+        summary, changes = folded.get("summary"), folded.get("changes")
         if not isinstance(summary, str) or not summary.strip():
-            log.warning("the worker returned an empty summary; compaction skipped until the next turn")
+            log.warning("the worker returned an empty summary")
             return None
         if not isinstance(changes, list):
-            log.warning("the worker's core memory changes were not a list; compaction skipped until the next turn")
+            log.warning("the worker's core memory changes were not a list")
             return None
-        core_memory = _apply_changes(view.core_memory, [c for c in map(_parse_change, changes) if c is not None])
-        return replace(view, summary=summary.strip(), core_memory=core_memory)
+        parsed = [c for c in map(_parse_change, changes) if c is not None]
+        # Facts removed outright: deleted, not also updated (that is a replacement), and existing.
+        deletes = {c.number for c in parsed if c.action == "delete"}
+        updates = {c.number for c in parsed if c.action == "update"}
+        deleted = len((deletes - updates) & set(range(1, len(view.core_memory) + 1)))
+        core_memory = _apply_changes(view.core_memory, parsed)
+        return replace(view, summary=summary.strip(), core_memory=core_memory), deleted
 
 
 class Change(NamedTuple):
@@ -255,6 +411,27 @@ def _as_text(messages: list[dict[str, Any]]) -> list[str]:
             function = call.get("function") or {}
             lines.append(f"Assistant called {function.get('name')}({function.get('arguments')})")
     return lines
+
+
+def _words(text: str) -> int:
+    return len(text.split())
+
+
+def _about(budget: int) -> int:
+    """The most words "about" `budget` allows: a model can't count words exactly."""
+    return budget + budget // 10
+
+
+def _numbered(facts: tuple[str, ...]) -> str:
+    """Core memory as the worker sees it: one numbered fact per line."""
+    return "\n".join(f"{number}. {fact}" for number, fact in enumerate(facts, start=1))
+
+
+def _wipes(before: int, after: int) -> bool:
+    """Whether going from `before` facts to `after` removes more than half of them, and at
+    least 3, at once: a small worker does this by mistake (it once left 1 fact of many), while
+    a user retracting a fact or two from a small core memory is real."""
+    return after < before / 2 and before - after >= 3
 
 
 def _chunks(lines: list[str], max_chars: int) -> list[str]:
