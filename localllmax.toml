@@ -96,6 +96,9 @@ query_embedding_timeout_seconds = 0.5
 retrieval_allowance_tokens = 1000
 snippet_clip_chars = 1200
 short_query_chars = 200
+# The most lookup-tool calls the model may make in one reply; a further call is told the limit
+# is reached.
+max_lookups_per_reply = 3
 
 # Thinking levels: reasoning budget in tokens ("off" disables thinking). A harness picks a
 # level with `reasoning_effort` (none/minimal -> off, low, medium, high/xhigh -> high).
@@ -141,7 +144,8 @@ default_thinking_level = "off"
 # The proxy keeps these conversations itself: their transcripts, plus the global memory that
 # reaches every one of them. A harness names the conversation with an X-Conversation-Id header.
 # Once a conversation is compacted, each new user message brings back the out-of-view messages
-# that match it (retrieval); `retrieval = false` on a profile turns that off.
+# that match it (retrieval), and the model gets the lookup tool to search them itself;
+# `retrieval = false` or `lookup_tool = false` on a profile turns either off.
 [profiles."qwen3.8-managed"]
 kind = "managed"
 upstream = "main"

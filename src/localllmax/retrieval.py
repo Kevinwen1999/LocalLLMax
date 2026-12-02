@@ -31,8 +31,8 @@ from typing import Any, NamedTuple
 
 from localllmax.config import ManagedSettings
 from localllmax.embedding import Embedder, QueryNotEmbedded
-from localllmax.managed import ManagedTurn, RetrievalRequest
-from localllmax.store import Addition, Corpus, MessageRef, RetrievedSnippet, SnippetScores, Store
+from localllmax.managed import ManagedTurn, OutOfView
+from localllmax.store import Addition, Corpus, Lookup, MessageRef, RetrievedSnippet, SnippetScores, Store
 from localllmax.text import estimated_tokens, searchable_text
 
 log = logging.getLogger("localllmax.retrieval")
@@ -45,7 +45,9 @@ RRF_K = 60
 MAX_QUERY_WORDS = 64
 # The block's delimiters and the line that tells the model what it holds.
 BLOCK_TAG = "from_earlier_in_this_conversation"
-BLOCK_INTRO = "Passages from earlier in this conversation, no longer in view, found by searching for the message above."
+# In a lookup's result, the line goes on with the query instead of "the message above".
+LOOKUP_INTRO = "Passages from earlier in this conversation, no longer in view, found by searching for"
+BLOCK_INTRO = f"{LOOKUP_INTRO} the message above."
 # The log line shows a query up to this long.
 LOGGED_QUERY_CHARS = 200
 
@@ -82,15 +84,31 @@ class Retrieval:
         """The block to add after the user's text, if anything was found."""
         if not self.snippets:
             return None
-        passages = "\n\n".join(snippet.passage() for snippet in self.snippets)
         return Addition(
-            f"<{BLOCK_TAG}>\n{BLOCK_INTRO}\n\n{passages}\n</{BLOCK_TAG}>",
-            self.query.text,
-            tuple(snippet.seq for snippet in self.snippets),
-            tuple(
-                RetrievedSnippet(MessageRef(self.corpus.conversation_id, snippet.seq), snippet.passage(), snippet.scores)
-                for snippet in self.snippets
-            ),
+            self._block(BLOCK_INTRO), self.query.text, self.sources, self._recorded_snippets()
+        )
+
+    def lookup(self) -> Lookup:
+        """This search as the lookup tool's answer: its result as the model sees it (the block,
+        or a plain line saying nothing was found), with its snippets."""
+        if not self.snippets:
+            result = f"Nothing earlier in this conversation matches {self.query.text!r}."
+        else:
+            result = self._block(f"{LOOKUP_INTRO} {self.query.text!r}.")
+        return Lookup(self.query.text, result, self._recorded_snippets())
+
+    @property
+    def sources(self) -> tuple[int, ...]:
+        return tuple(snippet.seq for snippet in self.snippets)
+
+    def _block(self, intro: str) -> str:
+        passages = "\n\n".join(snippet.passage() for snippet in self.snippets)
+        return f"<{BLOCK_TAG}>\n{intro}\n\n{passages}\n</{BLOCK_TAG}>"
+
+    def _recorded_snippets(self) -> tuple[RetrievedSnippet, ...]:
+        return tuple(
+            RetrievedSnippet(MessageRef(self.corpus.conversation_id, snippet.seq), snippet.passage(), snippet.scores)
+            for snippet in self.snippets
         )
 
 
@@ -131,13 +149,18 @@ class Retriever:
         if request is None:
             return None
         text = request.query(self._settings.short_query_chars)
-        if earlier is not None and earlier.corpus == request.corpus and earlier.query.text == text:
+        if earlier is not None and earlier.corpus == request.out_of_view.corpus and earlier.query.text == text:
             return earlier
         if earlier is not None and earlier.query.text == text:
             query = earlier.query
         else:
             query = await self._query(text)
-        return self._search(request, query)
+        return self._search(request.out_of_view, query)
+
+    async def look_up(self, out_of_view: OutOfView, text: str) -> Retrieval:
+        """The search for one call of the lookup tool: the same search, over the same messages,
+        as retrieval's, for the model's own query."""
+        return self._search(out_of_view, await self._query(text))
 
     async def _query(self, text: str) -> Query:
         started = time.perf_counter()
@@ -149,9 +172,9 @@ class Retriever:
             return Query(text, None, str(exc), time.perf_counter() - started)
         return Query(text, tuple(embedding), "", time.perf_counter() - started)
 
-    def _search(self, request: RetrievalRequest, query: Query) -> Retrieval:
+    def _search(self, out_of_view: OutOfView, query: Query) -> Retrieval:
         started = time.perf_counter()
-        corpus = request.corpus
+        corpus = out_of_view.corpus
         floor = self._settings.retrieval_relevance_floor
         similarity = self._store.similarities(corpus, query.embedding) if query.embedding is not None else {}
         words = query_words(query.text)
@@ -171,7 +194,7 @@ class Retriever:
                 fused_score, _rank(by_words, seq), bm25_by_position.get(seq), _rank(by_meaning, seq), similarity.get(seq)
             )
             snippet = _snippet(
-                seq, messages[seq], set(words), request.turns_ago(seq), self._settings.snippet_clip_chars, scores
+                seq, messages[seq], set(words), out_of_view.turns_ago(seq), self._settings.snippet_clip_chars, scores
             )
             if snippet is None:
                 continue

@@ -39,15 +39,26 @@ class ConversationMismatch(ValueError):
 SYSTEM_ROLES = frozenset({"system", "developer"})
 
 
-class RetrievalRequest(NamedTuple):
-    """What retrieval needs for a turn that ends in a new user message: what it may search; the
-    message's text, and the text of the model's reply just before it (without its thinking);
-    and the positions of the conversation's user messages, the new one included."""
+class OutOfView(NamedTuple):
+    """What a turn of a compacted conversation may search (retrieval and the lookup tool), and
+    the positions of the conversation's user messages up to this turn's, so a snippet can say
+    how many turns ago it was."""
 
     corpus: Corpus
+    user_positions: tuple[int, ...]
+
+    def turns_ago(self, seq: int) -> int:
+        """How many turns before this one the message at `seq` was."""
+        return sum(position > seq for position in self.user_positions)
+
+
+class RetrievalRequest(NamedTuple):
+    """What retrieval needs for a turn that ends in a new user message: what it may search; the
+    message's text, and the text of the model's reply just before it (without its thinking)."""
+
+    out_of_view: OutOfView
     user_text: str
     reply_before: str
-    user_positions: tuple[int, ...]
 
     def query(self, short_query_chars: int) -> str:
         """The query (GLOSSARY.md): the user's text, then the reply before it when the text is
@@ -56,10 +67,6 @@ class RetrievalRequest(NamedTuple):
         if len(self.user_text) < short_query_chars and self.reply_before:
             return f"{self.user_text}\n\n{self.reply_before}"
         return self.user_text
-
-    def turns_ago(self, seq: int) -> int:
-        """How many turns before this one the message at `seq` was."""
-        return sum(position > seq for position in self.user_positions)
 
 
 class ManagedTurn:
@@ -89,8 +96,10 @@ class ManagedTurn:
         # parent); None for a new conversation.
         self._extends = extends
         self._streamed = StreamedMessage()
-        # Set when the turn ends in a new user message and compaction has taken messages out
-        # of view: what retrieval needs to answer that message.
+        # Set once compaction has taken messages out of view: what retrieval and the lookup tool
+        # may search; and, when the turn ends in a new user message, what retrieval needs to
+        # answer it.
+        self.out_of_view: OutOfView | None = None
         self.retrieval_request: RetrievalRequest | None = None
 
     def add(self, addition: Addition) -> None:
@@ -111,14 +120,15 @@ class ManagedTurn:
             return False
         return self._record(self._streamed.message())
 
-    def record_whole(self, payload: dict[str, Any]) -> bool:
-        """Record a non-streamed reply; True if the turn was recorded."""
+    def record_whole(self, payload: dict[str, Any], *, addition: Addition | None = None) -> bool:
+        """Record a non-streamed reply, with what the proxy added before it (hidden lookup
+        rounds); True if the turn was recorded."""
         message = first_choice(payload).get("message")
         if not isinstance(message, dict):
             return False
-        return self._record(message)
+        return self._record(message, addition)
 
-    def _record(self, reply: dict[str, Any]) -> bool:
+    def _record(self, reply: dict[str, Any], addition: Addition | None = None) -> bool:
         # The conversation the turn builds on was deleted while it generated. Recording would
         # bring it back holding only this turn (or, for a branch, fail on its missing parent);
         # the harness's next turn starts a new conversation from its whole history instead.
@@ -128,7 +138,7 @@ class ManagedTurn:
             )
             return False
         # A new conversation or branch is only created now, so a failed turn leaves nothing behind.
-        rows = [*self._new, TranscriptRow(reply, _chain(self._history_hash, reply))]
+        rows = [*self._new, TranscriptRow(reply, _chain(self._history_hash, reply), addition)]
         self._store.append(self.conversation_id, rows, branch_of=self._branch_of)
         return True
 
@@ -200,10 +210,10 @@ def _turn(
     turn = ManagedTurn(
         store, conversation_id, prompt, new, hashes[-1] if hashes else "", branch_of=branch_of, extends=extends
     )
-    # Retrieval answers a new user message, from the messages compaction has taken out of view.
-    # A new branch searches its parent, whose messages it is about to copy.
+    # Retrieval and the lookup tool search the messages compaction has taken out of view. A new
+    # branch searches its parent, whose messages it is about to copy.
     layout = _layout(with_new, view)
-    if new and new[-1].message.get("role") == "user" and layout.start > layout.head:
+    if layout.start > layout.head:
         searched = branch_of.parent_id if branch_of else conversation_id
         pinned = () if layout.pinned is None else (layout.pinned,)
         # A message a snippet still in view (on a turn in view, or on the request pinned there)
@@ -214,13 +224,18 @@ def _turn(
             if at >= layout.start or at == layout.pinned
             for seq in addition.sources
         }
-        before = with_new[-2] if len(with_new) > 1 else {}
-        turn.retrieval_request = RetrievalRequest(
+        turn.out_of_view = OutOfView(
             Corpus(searched, range(layout.head, layout.start), (*pinned, *sorted(shown))),
-            user_text=message_text(new[-1].message.get("content")),
-            reply_before=message_text(before.get("content")) if before.get("role") == "assistant" else "",
             user_positions=tuple(i for i, message in enumerate(with_new) if message.get("role") == "user"),
         )
+        # Retrieval answers a new user message.
+        if new and new[-1].message.get("role") == "user":
+            before = with_new[-2] if len(with_new) > 1 else {}
+            turn.retrieval_request = RetrievalRequest(
+                turn.out_of_view,
+                user_text=message_text(new[-1].message.get("content")),
+                reply_before=message_text(before.get("content")) if before.get("role") == "assistant" else "",
+            )
     return turn
 
 
@@ -269,7 +284,8 @@ def model_view(
 ) -> list[dict[str, Any]]:
     """What the model sees of a stored conversation: its system prompt, then the global memory,
     the core memory and the summary, then the messages from `view.through` on (the ones before
-    it are in the summary), each with what the proxy added to it (`additions`, by position).
+    it are in the summary), each with what the proxy added to it (`additions`, by position):
+    snippets after its text, hidden lookup rounds before it.
     Everything up to the turns changes only when the global memory is edited or the
     conversation is compacted.
 
@@ -278,7 +294,15 @@ def model_view(
     the model still needs it, and the chat template needs a user message to anchor them."""
     head, start, pinned = _layout(stored, view)
     positions = [*range(head), *([] if pinned is None else [pinned]), *range(start, len(stored))]
-    in_view = [with_addition(stored[i], additions[i].text) if i in additions else stored[i] for i in positions]
+    in_view: list[dict[str, Any]] = []
+    for i in positions:
+        addition = additions.get(i)
+        if addition is None:
+            in_view.append(stored[i])
+            continue
+        # Hidden lookup rounds came before the reply they led to; snippets follow a message's text.
+        in_view += addition.rounds
+        in_view.append(with_addition(stored[i], addition.text) if addition.text else stored[i])
     core_memory = "\n".join(f"- {fact}" for fact in view.core_memory)
     blocks = [
         f"{header}\n\n{text.strip()}"

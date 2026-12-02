@@ -127,7 +127,7 @@ curl -X POST http://127.0.0.1:4000/admin/background/wait            # wait until
 The transcript view's `messages` are the word-for-word transcript. Beside them, `additions`
 lists what the proxy added to messages in the model's view, so you can see why the model knew
 (or didn't know) something; messages without additions have none. Each entry has the
-message's position `seq`, its `kind` (`retrieved_snippets`), the `query` that found it, the
+message's position `seq`, its `kind` (`retrieved_snippets`, or `lookups` below), the `query` that found it, the
 `text` as the model saw it after the message, and its `snippets`. Each snippet has its
 `text` (the labelled passage), its `source` (`conversation_id` and `seq`: for a new branch's
 first turn, the parent conversation), and its `scores` for the whole source message, even when
@@ -135,6 +135,11 @@ the snippet is its thinking: `fused` (reciprocal rank fusion), `rank_by_words` a
 `rank_by_meaning`, each `null` where that ranking didn't have the message, and `similarity`
 (cosine, to the query), whenever both had an embedding, so it can show for a message outside
 the ten best by meaning. Snippets stored before scores were recorded show an empty list.
+
+A reply the model gave after using the lookup tool has an entry of `kind` `lookups` instead, on
+the reply's own position: `rounds`, the hidden calls and results exactly as the model saw them
+before the reply, and `lookups`, each call's `query`, its `result` and its `snippets` (with
+sources and scores, as above).
 
 ```json
 {"conversation_id": "c-…", "messages": [...], "additions": [
@@ -221,6 +226,26 @@ turn. Each retrieval logs one line with its query, the hits of each ranking (by 
 meaning, or why there was none by meaning), how many snippets each ranking found, tokens
 added and time spent. Retrieval is on for managed profiles; set
 `retrieval = false` on a profile to turn it off.
+
+From a conversation's first compaction on, the model also gets the **lookup tool**,
+`lookup_earlier_conversation`, added after the harness's own tools (or alone), so it can search
+the out-of-view part of the conversation itself. Its only argument is a `query` string; the result
+is a block of snippets like retrieval's (same search, same messages, the same allowance per call,
+nothing already in view from this turn's retrieval or earlier lookups), or a plain line saying
+nothing matched. The proxy answers the tool itself, inside the reply: when
+the model's message calls it, the proxy runs the search, puts the call and its result in the
+model's view, and generates again. Any harness tool calls in that message are dropped, and the
+model makes them again after seeing the result. The harness gets one ordinary reply, with only its
+own tool calls and with usage summed over every round, and never sees the tool. One reply makes
+at most `[managed] max_lookups_per_reply` lookups (3); a further call is answered "lookup limit
+reached; answer from what you have"; if the model calls yet again, those calls are dropped and
+the reply ends there. The **lookup rounds** are stored beside the reply and put back before it,
+byte for byte, on every later request, until compaction folds the reply away; they are never
+folded themselves, branches carry them, and deleting the conversation deletes them. Each round
+logs one line with its queries, snippets, tokens added and time. Set `lookup_tool = false` on a
+profile to turn it off; requests are then as with retrieval alone. For now the tool is offered
+on non-streamed requests only, the ones whose replies the proxy can answer it in; streamed
+requests don't carry it.
 
 Every transcript message is stored ready for retrieval. Each message goes into a
 **full-text index** (SQLite FTS5, thinking included) as it is recorded. In the background after the reply, the embeddings

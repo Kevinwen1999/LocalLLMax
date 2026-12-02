@@ -25,24 +25,26 @@ def test_config_saved_with_a_utf8_byte_order_mark_loads(tmp_path: Path) -> None:
     assert "qwen3.8-passthrough" in load_config(config_file).profiles
 
 
+@pytest.mark.parametrize("switch", ["retrieval", "lookup_tool"])
 @pytest.mark.parametrize("value", ["true", "false"])
-def test_retrieval_on_a_passthrough_profile_is_refused(tmp_path: Path, value: str) -> None:
+def test_a_managed_only_switch_on_a_passthrough_profile_is_refused(tmp_path: Path, switch: str, value: str) -> None:
     config_file = tmp_path / "localllmax.toml"
-    config_file.write_text(BASE_CONFIG + f"retrieval = {value}\n")
+    config_file.write_text(BASE_CONFIG + f"{switch} = {value}\n")
 
-    with pytest.raises(ValueError, match="'qwen3.8-passthrough' sets `retrieval`, which only managed profiles have"):
+    with pytest.raises(ValueError, match=f"'qwen3.8-passthrough' sets `{switch}`, which only managed profiles have"):
         load_config(config_file)
 
 
-def test_managed_profiles_have_retrieval_unless_it_is_switched_off(tmp_path: Path) -> None:
+@pytest.mark.parametrize("switch", ["retrieval", "lookup_tool"])
+def test_managed_profiles_have_retrieval_and_the_lookup_tool_unless_switched_off(tmp_path: Path, switch: str) -> None:
     config_file = tmp_path / "localllmax.toml"
-    config_file.write_text(BASE_CONFIG + managed_profiles().replace('default_thinking_level = "off"', "retrieval = false"))
+    config_file.write_text(BASE_CONFIG + managed_profiles().replace('default_thinking_level = "off"', f"{switch} = false"))
 
     profiles = load_config(config_file).profiles
 
-    assert profiles["qwen3.8-managed"].retrieval
-    assert not profiles["qwen3.8-fast"].retrieval
-    assert not profiles["qwen3.8-passthrough"].retrieval
+    assert getattr(profiles["qwen3.8-managed"], switch)
+    assert not getattr(profiles["qwen3.8-fast"], switch)
+    assert not getattr(profiles["qwen3.8-passthrough"], switch)
 
 
 def test_profile_of_an_unknown_kind_is_refused(tmp_path: Path) -> None:
@@ -88,6 +90,7 @@ RETRIEVAL_SETTINGS = (
     "retrieval_allowance_tokens",
     "snippet_clip_chars",
     "short_query_chars",
+    "max_lookups_per_reply",
 )
 
 
@@ -97,11 +100,11 @@ def test_retrieval_settings_have_defaults(tmp_path: Path) -> None:
 
     managed = load_config(config_file).managed
 
-    assert [getattr(managed, name) for name in RETRIEVAL_SETTINGS] == [0.5, 0.5, 1000, 1200, 200]
+    assert [getattr(managed, name) for name in RETRIEVAL_SETTINGS] == [0.5, 0.5, 1000, 1200, 200, 3]
 
 
 def test_retrieval_settings_can_be_set(tmp_path: Path) -> None:
-    values = [0.35, 1.5, 600, 800, 120]
+    values = [0.35, 1.5, 600, 800, 120, 1]
     config_file = tmp_path / "localllmax.toml"
     config_file.write_text(
         BASE_CONFIG
@@ -123,6 +126,7 @@ def test_retrieval_settings_can_be_set(tmp_path: Path) -> None:
         ("retrieval_allowance_tokens = 0", "must be above 0"),
         ("snippet_clip_chars = 0", "must be above 0"),
         ("short_query_chars = -1", "can't be below 0"),
+        ("max_lookups_per_reply = -1", "can't be below 0"),
         ("retrieval_allowance_tokens = 200", r"snippet_clip_chars \(1200, about 300 tokens\) must fit"),
     ],
 )

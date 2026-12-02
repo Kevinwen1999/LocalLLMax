@@ -60,11 +60,15 @@ compaction_trigger_tokens = 120
 compaction_target_tokens = 80
 """
 
-# Compaction on its own, as v1 had it: retrieval would add snippets to the prompts these tests size.
-COMPACTING_CONFIG = BASE_CONFIG + managed_profiles("retrieval = false") + COMPACTION_SIZES
+# Compaction on its own, as v1 had it: retrieval's snippets and the lookup tool would change the
+# prompts these tests size.
+COMPACTING_CONFIG = BASE_CONFIG + managed_profiles("retrieval = false\nlookup_tool = false") + COMPACTION_SIZES
 
-# Compaction with retrieval, the managed profiles' default.
-RETRIEVAL_CONFIG = MANAGED_CONFIG + COMPACTION_SIZES
+# Compaction with retrieval, without the lookup tool, which the tests in test_lookup.py add.
+RETRIEVAL_CONFIG = BASE_CONFIG + managed_profiles("lookup_tool = false") + COMPACTION_SIZES
+
+# Compaction with retrieval and the lookup tool, the managed profiles' default.
+RETRIEVAL_AND_LOOKUP_CONFIG = MANAGED_CONFIG + COMPACTION_SIZES
 
 
 # The embeddings upstream that embeds transcript messages, to add to a managed config.

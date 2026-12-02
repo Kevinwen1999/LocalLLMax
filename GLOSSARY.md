@@ -96,6 +96,10 @@ _Avoid_: injection, augmentation
 A tool the proxy offers the model in managed conversations and answers itself, so the model can search the out-of-view transcript when it chooses to. The harness never sees the tool's calls or results.
 _Avoid_: recall tool, search tool, memory tool
 
+**Lookup round**:
+One pass inside a reply in which the model called the lookup tool: its call and the proxy's result, hidden from the harness, after which the model generates again. A reply's lookup rounds are an addition, put back before the reply on later turns.
+_Avoid_: hop, iteration, sub-request
+
 **Recall**:
 How much of a conversation the model can still answer about correctly, as the recall eval measures it.
 _Avoid_: for retrieval or the lookup tool
