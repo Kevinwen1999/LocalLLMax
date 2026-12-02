@@ -95,7 +95,6 @@ class ManagedTurn:
         # The stored conversation the turn builds on (the one it continues, or a branch's
         # parent); None for a new conversation.
         self._extends = extends
-        self._streamed = StreamedMessage()
         # Set once compaction has taken messages out of view: what retrieval and the lookup tool
         # may search; and, when the turn ends in a new user message, what retrieval needs to
         # answer it.
@@ -107,18 +106,6 @@ class ManagedTurn:
         once the turn is recorded, of every later one."""
         self._new[-1] = self._new[-1]._replace(addition=addition)
         self.prompt[-1] = with_addition(self.prompt[-1], addition.text)
-
-    def observe(self, event: dict[str, Any]) -> None:
-        """Take one streamed event of the reply."""
-        self._streamed.observe(event)
-
-    def record_streamed(self) -> bool:
-        """Record the streamed reply, if it finished; True if the turn was recorded."""
-        # A stream that broke off (an engine error event, no finish reason) isn't recorded: the
-        # harness never got a whole reply, so it resends the turn.
-        if not self._streamed.finished:
-            return False
-        return self.record_reply(self._streamed.message())
 
     def record_whole(self, payload: dict[str, Any], *, addition: Addition | None = None) -> bool:
         """Record a non-streamed reply, with what the proxy added before it (hidden lookup

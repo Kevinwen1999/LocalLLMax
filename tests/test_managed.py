@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from tests.conftest import MANAGED_CONFIG, make_proxy
-from tests.conversations import ASK, SYSTEM, completion, send, transcript
+from tests.conversations import ASK, SYSTEM, completion, events_of, send, transcript
 from tests.fakes import FakeLlamaServer
 from tests.samples import ENGINE_OVERFLOW
 
@@ -283,6 +283,22 @@ async def test_a_reply_on_the_output_cap_is_recorded_even_when_its_thinking_cann
     assert (await transcript(managed, "conv-1"))[-1]["content"] == "Use SQL"
     [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert "thinking_tokens=unknown" in warning
+
+
+async def test_before_the_lookup_tool_is_offered_a_streamed_reply_s_tool_calls_arrive_as_the_engine_streams_them(
+    managed: httpx.AsyncClient, engine: FakeLlamaServer
+) -> None:
+    engine.reply_stream(tool_call_stream())
+
+    response = await send(managed, "conv-1", [SYSTEM, ASK], stream=True)
+
+    events = events_of(response.content)
+    pieces = [e["choices"][0]["delta"]["tool_calls"] for e in events if e["choices"][0]["delta"].get("tool_calls")]
+    assert [piece[0]["function"].get("arguments") for piece in pieces] == ["", '{"path": ', '"schema.sql"}']
+    assert events[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    assert (await transcript(managed, "conv-1"))[-1]["tool_calls"] == [
+        {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "schema.sql"}'}}
+    ]
 
 
 async def test_harness_echo_differences_still_continue_the_conversation(

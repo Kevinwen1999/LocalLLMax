@@ -259,7 +259,17 @@ id, one finish at the very end, and usage summed over every round in the final u
 transcript records the reply as the harness heard it, every round's text; the model's view keeps
 each round's own. The generation slot stays held for the whole reply, and a harness that leaves
 in the middle frees it, with nothing recorded. Before the first compaction, or with
-`lookup_tool = false`, a streamed reply passes through as the engine sends it.
+`lookup_tool = false`, a managed streamed reply is relayed the same way, except that its tool
+calls go out as they arrive.
+
+A managed reply whose model thinks and then ends without any text or tool calls (an **empty
+answer**) gets one **answer retry** within the same reply: the proxy sends the model's message
+back to the engine with its thinking closed and nothing after it, and the model writes the answer
+there. The harness gets the thinking and that answer as one reply (one completion id, usage summed),
+streamed or not, and the transcript and the model's later prompts keep it as one ordinary message,
+so the retry adds nothing to the prompt. A reply that ended on the output cap isn't retried. If the
+retry is empty too, or the engine refuses it, the harness gets the empty reply and the proxy logs a
+warning. Every retry is logged with the reply's completion id (ADR 0008).
 
 Every transcript message is stored ready for retrieval. Each message goes into a
 **full-text index** (SQLite FTS5, thinking included) as it is recorded. In the background after the reply, the embeddings

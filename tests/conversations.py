@@ -6,6 +6,8 @@ from typing import Any
 
 import httpx
 
+from tests.fakes import parse_sse
+
 SYSTEM = {"role": "system", "content": "You are a coding assistant."}
 ASK = {"role": "user", "content": "Which database should the CLI use?"}
 
@@ -72,3 +74,36 @@ def conversation_of(response: httpx.Response) -> str:
     """The conversation a managed response says it belongs to."""
     assert response.status_code == 200, response.text
     return response.headers["X-Conversation-Id"]
+
+
+def usage(prompt: int, completion_tokens: int) -> dict[str, int]:
+    """Token counts as the engine reports them."""
+    return {"prompt_tokens": prompt, "completion_tokens": completion_tokens, "total_tokens": prompt + completion_tokens}
+
+
+def engine_event(
+    delta: dict[str, Any] | None = None,
+    finish: str | None = None,
+    *,
+    completion_id: str = "chatcmpl-r1",
+    tokens: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """One event of a streamed reply from the engine."""
+    event: dict[str, Any] = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish}],
+    }
+    if tokens is not None:
+        event["usage"] = tokens
+    return event
+
+
+def events_of(body: bytes) -> list[dict[str, Any]]:
+    """The JSON events of a streamed reply the harness got."""
+    return [event for event in parse_sse(body) if isinstance(event, dict)]
+
+
+def said(events: list[dict[str, Any]], field: str) -> str:
+    """One delta field (content, reasoning_content) across the events, concatenated."""
+    return "".join(e["choices"][0]["delta"].get(field) or "" for e in events if e.get("choices"))

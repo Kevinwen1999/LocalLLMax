@@ -100,6 +100,14 @@ _Avoid_: recall tool, search tool, memory tool
 One pass inside a reply in which the model called the lookup tool: its call and the proxy's result, hidden from the harness, after which the model generates again. A reply's lookup rounds are an addition, put back before the reply on later turns.
 _Avoid_: hop, iteration, sub-request
 
+**Empty answer**:
+A managed reply's message in which the model thought, then ended of its own accord with no text and no tool calls.
+_Avoid_: blank reply, null answer
+
+**Answer retry**:
+The one more round a managed reply gets after an empty answer: the proxy sends the model's message back as the start of its message to continue, the thinking closed and nothing after it, and the model writes its answer there. The thinking and that answer make one message, for the harness, the transcript and the model's view alike, so the retry leaves no addition. A reply gets at most one.
+_Avoid_: re-ask, regeneration, nudge
+
 **Recall**:
 How much of a conversation the model can still answer about correctly, as the recall eval measures it.
 _Avoid_: for retrieval or the lookup tool
