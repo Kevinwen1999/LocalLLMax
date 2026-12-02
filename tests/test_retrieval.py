@@ -4,6 +4,7 @@ the out-of-view transcript messages that match it, as retrieved snippets after t
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import sys
@@ -646,3 +647,114 @@ async def test_a_message_the_snippet_of_a_request_pinned_in_view_brought_back_is
     assert RELAY_ANSWER in added_to(pinned, ASK_RELAY)
     repeated = added_to(engine.requests[-1]["messages"][-1], again)
     assert RELAY_ANSWER not in repeated and RELAY_QUESTION["content"] not in repeated
+
+
+async def test_regenerating_a_reply_that_had_snippets_sends_the_model_the_very_same_prompt(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    history = [*await compacted(proxy, engine, worker), ASK_RELAY]
+    engine.reply_json(completion("Port 8443.", "Found it."))
+    parent = conversation_of(await send(proxy, None, history))
+    first = engine.requests[-1]["messages"]
+    await wait_for_background(proxy)
+    engine.reply_json(completion("It is 8443.", "Again."))
+
+    # The same history again: a branch sharing every message, the question with its snippets too.
+    branch = conversation_of(await send(proxy, None, history))
+
+    assert branch != parent
+    assert BLOCK_START in first[-1]["content"]
+    assert engine.requests[-1]["messages"] == first
+
+
+async def test_a_branch_s_copies_of_its_parent_s_messages_carry_their_snippets(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    # One snippet a turn, so the turns after the relay question still find something new.
+    config = ALONE_CONFIG + "retrieval_allowance_tokens = 40\nsnippet_clip_chars = 100\n"
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=config) as proxy:
+        history = [*await compacted(proxy, engine, worker), ASK_RELAY]
+        engine.reply_json(completion("Port 8443.", "Found it."))
+        await send(proxy, None, history)
+        history.append(reply("Port 8443."))
+        # The parent's next message, where the branch will part from it, gets snippets of its own.
+        engine.reply_json(completion("Good.", "Fine."))
+        await send(proxy, None, [*history, user("What did the storage layer answer say?")])
+        parent_turn = engine.requests[-1]["messages"]
+        await wait_for_background(proxy)
+        edited = [*history, user("What did the storage layer question ask?")]
+        engine.reply_json(completion("Noted.", "Ok."))
+
+        await send(proxy, None, edited)
+        branch_turn = engine.requests[-1]["messages"]
+        # The branch's next turn reads its own stored copies.
+        engine.reply_json(completion("Bye.", "Done."))
+        await send(proxy, None, [*edited, reply("Noted."), user("Bye.")])
+        next_branch_turn = engine.requests[-1]["messages"]
+
+    assert BLOCK_START in parent_turn[-3]["content"]
+    assert BLOCK_START in parent_turn[-1]["content"]
+    assert branch_turn[:-1] == parent_turn[:-1]
+    # The parent's snippets at the branch point stay the parent's: the branch has its own there.
+    assert branch_turn[-1]["content"].count(BLOCK_START) == 1
+    assert next_branch_turn[: len(parent_turn) - 1] == parent_turn[:-1]
+    assert next_branch_turn[len(parent_turn) - 1] == branch_turn[-1]
+
+
+async def test_compaction_folds_only_what_was_said_and_takes_the_snippets_away_with_their_message(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    for _ in range(5):
+        worker.reply_json(fold_reply(SUMMARY))
+    history = [*await compacted(proxy, engine, worker), ASK_RELAY]
+    engine.reply_json(completion("Port 8443.", "Found it."))
+    conversation = conversation_of(await send(proxy, None, history))
+    turn_5_block = added_to(engine.requests[-1]["messages"][-1], ASK_RELAY)
+    history.append(reply("Port 8443."))
+    await wait_for_background(proxy)
+    # More turns, until compaction has taken turn 5, the question and its snippets, out of view.
+    for k in range(6, 10):
+        history.append(question(k))
+        engine.reply_json(completion(answer(k)["content"], thinking(k)))
+        await send(proxy, None, history)
+        history.append(answer(k))
+        await wait_for_background(proxy)
+        if (await conversation_details(proxy, conversation))["compacted_through"] > 10:
+            break
+    assert (await conversation_details(proxy, conversation))["compacted_through"] > 10
+    asks_back = user("What did I ask you to remind me of?")
+    history.append(asks_back)
+    engine.reply_json(completion("The relay port.", "Recall."))
+
+    await send(proxy, None, history)
+
+    folds = [json.dumps(request["messages"]) for request in worker.requests]
+    [folding_turn_5] = [fold for fold in folds if ASK_RELAY["content"] in fold]
+    assert "from_earlier_in_this_conversation" not in folding_turn_5 and "<passage" not in folding_turn_5
+    # The snippets' own text: the relay answer, folded once already with turn 1, isn't folded again.
+    assert RELAY_ANSWER in turn_5_block and RELAY_ANSWER not in folding_turn_5
+    prompt = engine.requests[-1]["messages"]
+    assert BLOCK_START in turn_5_block
+    assert not [m for m in prompt if turn_5_block in str(m.get("content"))]
+    # The folded question can be brought back like any other message: as it was asked.
+    assert f'<passage role="user" turns_ago="2">\n{ASK_RELAY["content"]}\n</passage>' in added_to(prompt[-1], asks_back)
+
+
+async def test_deleting_a_conversation_leaves_none_of_its_snippets_behind(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    history = [*await compacted(proxy, engine, worker), ASK_RELAY]
+    engine.reply_json(completion("Port 8443.", "Found it."))
+    doomed = conversation_of(await send(proxy, None, history))
+    assert BLOCK_START in engine.requests[-1]["messages"][-1]["content"]
+    await wait_for_background(proxy)
+
+    assert (await proxy.delete(f"/admin/conversations/{doomed}")).status_code == 200
+
+    assert (await proxy.get(f"/admin/conversations/{doomed}")).status_code == 404
+    # A new conversation under the same id, with a message where the old one had snippets.
+    engine.reply_json(completion("Port 8443.", "Found it."))
+    assert conversation_of(await send(proxy, doomed, history)) == doomed
+    engine.reply_json(completion("Good.", "Fine."))
+    await send(proxy, doomed, [*history, reply("Port 8443."), user("Thanks.")])
+    assert engine.requests[-1]["messages"][len(history) - 1] == ASK_RELAY

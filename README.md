@@ -190,7 +190,11 @@ refused), after the user's
 text in one `<from_earlier_in_this_conversation>` block. Only the model sees the block: the
 harness's messages and the transcript are unchanged. The block is stored beside its message,
 and every later prompt carries it, byte for byte, so the cache still holds, even after a
-restart. Nothing is added before the first compaction, or to the tool-result steps of an agent
+restart. A branch's copies of its parent's messages carry their blocks too, so its prompt
+matches the parent's up to the branch point. Compaction folds only what the harness and model
+said, never a block; once a message is folded away its block goes with it, and the message
+can be retrieved like any other. Deleting a conversation deletes its blocks. Nothing is added
+before the first compaction, or to the tool-result steps of an agent
 turn. Each retrieval logs one line with its query, the hits of each ranking (by words, by
 meaning, or why there was none by meaning), how many snippets each ranking found, tokens
 added and time spent. Retrieval is on for managed profiles; set

@@ -393,6 +393,11 @@ class Store:
         )
         return {seq: Addition(text, query, tuple(json.loads(sources))) for seq, text, query, sources in rows}
 
+    def shared_additions(self, branch_of: BranchPoint) -> dict[int, Addition]:
+        """The parent's additions on the messages a branch shares with it, which the branch's
+        copies carry (the store copies them when it creates the branch)."""
+        return {seq: addition for seq, addition in self.additions(branch_of.parent_id).items() if seq < branch_of.shared}
+
     def unembedded(self, *, limit: int, after: MessageRef | None = None) -> list[StoredMessage]:
         """Up to `limit` transcript messages that have no embedding yet, in conversation and
         position order, starting after `after` (so a pass can move past one it couldn't embed)."""
@@ -493,9 +498,9 @@ class Store:
         branch_of: BranchPoint | None = None,
     ) -> None:
         """Add rows to the end of a conversation's transcript, creating the conversation if
-        needed. A new branch starts with its parent's shared messages, from the view its
-        branch point names, and with copies of the parent's snapshots up to that view's, so a
-        branch of the branch finds them too."""
+        needed. A new branch starts with its parent's shared messages and their additions, from
+        the view its branch point names, and with copies of the parent's snapshots up to that
+        view's, so a branch of the branch finds them too."""
         view = branch_of.start if branch_of is not None else CompactedView()
         with self._db:
             created = self._db.execute(
@@ -515,6 +520,13 @@ class Store:
                     "INSERT INTO transcript (conversation_id, seq, message, prefix_hash, embedding)"
                     " SELECT ?, seq, message, prefix_hash, embedding FROM transcript"
                     " WHERE conversation_id = ? AND seq < ? ORDER BY seq",
+                    (conversation_id, branch_of.parent_id, branch_of.shared),
+                )
+                # The additions shared_additions reads for the branch's first turn, copied whole:
+                # a column added for another kind of addition must be added here too.
+                self._db.execute(
+                    "INSERT INTO additions (conversation_id, seq, text, query, sources)"
+                    " SELECT ?, seq, text, query, sources FROM additions WHERE conversation_id = ? AND seq < ?",
                     (conversation_id, branch_of.parent_id, branch_of.shared),
                 )
                 self._db.execute(
