@@ -9,6 +9,11 @@ the checks instead: ruff, mypy (strict) and pytest, run by `.githooks/pre-commit
   each entry lists under _Avoid_. A new domain term goes into the glossary in the same change.
 - A change that contradicts an ADR in `docs/adr/` either follows the ADR or comes with a new ADR
   that replaces it.
+- A change that relies on how llama-server treats a request (a request field, a continuation, what
+  a reply holds) cites where that behaviour is established: the research doc
+  `docs/research/llama-cpp-qwen35-runtime-facts.md`, or the source of the release the proxy runs
+  (`b12835`). A behaviour the doc marks unverified is read in that source first. The fake engine
+  in `tests/fakes.py` refuses what that release refuses, so the tests can catch a wrong request.
 
 ## Shape
 
