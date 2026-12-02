@@ -3,7 +3,21 @@ what gets embedded."""
 
 from __future__ import annotations
 
+import math
 from typing import Any, NamedTuple
+
+# Characters per token, to size text without asking the engine (retrieval's snippets).
+CHARS_PER_TOKEN = 4
+
+
+def estimated_tokens(text: str) -> int:
+    """About how many tokens the text takes, from its length."""
+    return tokens_in_chars(len(text))
+
+
+def tokens_in_chars(chars: int) -> int:
+    """About how many tokens a text this many characters long takes."""
+    return math.ceil(chars / CHARS_PER_TOKEN)
 
 
 def message_text(content: Any) -> str:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -25,7 +26,7 @@ from tests.compacting import (
     wait_for_background,
 )
 from tests.conftest import COMPACTING_CONFIG, EMBEDDINGS_UPSTREAM, RETRIEVAL_CONFIG, make_proxy, upstreams
-from tests.conversations import SYSTEM, completion, conversation_of, reply, send, transcript, user
+from tests.conversations import SYSTEM, completion, conversation_details, conversation_of, reply, send, transcript, user
 from tests.fakes import FakeLlamaServer
 
 # The first turn states a fact no other turn mentions. Each message is 10 words, like the
@@ -33,21 +34,27 @@ from tests.fakes import FakeLlamaServer
 RELAY_QUESTION = user("Which port should the relay listen on for clients now?")
 RELAY_ANSWER = "The relay listens on port 8443 for every client connection."
 ASK_RELAY = user("Remind me which port the relay listens on?")
+# The fourth turn, unless a test gives its own: about the storage layer, like the two before it.
+STORAGE_TURN = (question(4), answer(4)["content"])
 BLOCK_START = "\n\n<from_earlier_in_this_conversation>"
 # Close in meaning to the relay messages (by the fake embeddings, see `meanings`), but sharing
 # no word with anything said or thought in the turns that leave the view.
 ASK_FORWARDER = user("What number did our forwarder bind to?")
 RELAY_MEANING = {"relay": 0, "forwarder": 0}
 
+# Retrieval with each user message searched on its own, so the question a test asks decides
+# what matches (by default a message this short is searched with the reply before it, which
+# the short-query test checks on RETRIEVAL_CONFIG).
+ALONE_CONFIG = RETRIEVAL_CONFIG + "short_query_chars = 0\n"
 # Retrieval by keywords and by meaning: the embeddings upstream embeds the messages and queries.
-HYBRID_CONFIG = RETRIEVAL_CONFIG + EMBEDDINGS_UPSTREAM
+HYBRID_CONFIG = ALONE_CONFIG + EMBEDDINGS_UPSTREAM
 
 
 @pytest.fixture
 async def proxy(tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer) -> AsyncIterator[httpx.AsyncClient]:
     """A managed proxy that compacts after a few short turns, with retrieval on (the default),
     and no embeddings upstream: keyword search only."""
-    async with make_proxy(tmp_path, upstreams(engine, worker), config=RETRIEVAL_CONFIG) as client:
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=ALONE_CONFIG) as client:
         yield client
 
 
@@ -61,10 +68,16 @@ async def hybrid(
         yield client
 
 
-async def four_turns(proxy: httpx.AsyncClient, engine: FakeLlamaServer) -> list[dict[str, Any]]:
+async def four_turns(
+    proxy: httpx.AsyncClient,
+    engine: FakeLlamaServer,
+    relay_answer: str = RELAY_ANSWER,
+    last_turn: tuple[dict[str, Any], str] = STORAGE_TURN,
+) -> list[dict[str, Any]]:
     """Four turns of one conversation, the relay fact first, then three about the storage
-    layer; the history as the harness echoes it. The fourth passes the compaction trigger."""
-    turns = [(RELAY_QUESTION, RELAY_ANSWER), *((question(k), answer(k)["content"]) for k in range(2, 5))]
+    layer (or `last_turn` last); the history as the harness echoes it. The fourth passes the
+    compaction trigger."""
+    turns = [(RELAY_QUESTION, relay_answer), *((question(k), answer(k)["content"]) for k in (2, 3)), last_turn]
     history: list[dict[str, Any]] = [SYSTEM]
     for k, (asked, said) in enumerate(turns, start=1):
         history.append(asked)
@@ -74,10 +87,16 @@ async def four_turns(proxy: httpx.AsyncClient, engine: FakeLlamaServer) -> list[
     return history
 
 
-async def compacted(proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer) -> list[dict[str, Any]]:
+async def compacted(
+    proxy: httpx.AsyncClient,
+    engine: FakeLlamaServer,
+    worker: FakeLlamaServer,
+    relay_answer: str = RELAY_ANSWER,
+    last_turn: tuple[dict[str, Any], str] = STORAGE_TURN,
+) -> list[dict[str, Any]]:
     """four_turns, compacted so the first two are out of view."""
     worker.reply_json(fold_reply(SUMMARY))
-    history = await four_turns(proxy, engine)
+    history = await four_turns(proxy, engine, relay_answer, last_turn)
     await wait_for_background(proxy)
     return history
 
@@ -200,7 +219,7 @@ async def test_snippets_reach_the_model_byte_for_byte_on_later_turns_and_after_a
 ) -> None:
     follow_up = user("Thanks, that settles the relay.")
     after_restart = user("One more thing about the relay.")
-    async with make_proxy(tmp_path, upstreams(engine, worker), config=RETRIEVAL_CONFIG) as before:
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=ALONE_CONFIG) as before:
         history = [*await compacted(before, engine, worker), ASK_RELAY]
         engine.reply_json(completion("Port 8443.", "Found it."))
         await send(before, None, history)
@@ -209,7 +228,7 @@ async def test_snippets_reach_the_model_byte_for_byte_on_later_turns_and_after_a
         engine.reply_json(completion("Good.", "Fine."))
         await send(before, None, history)
         next_turn = engine.requests[-1]["messages"]
-    async with make_proxy(tmp_path, upstreams(engine, worker), config=RETRIEVAL_CONFIG) as after:
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=ALONE_CONFIG) as after:
         engine.reply_json(completion("Ask away.", "Sure."))
         await send(after, None, [*history, reply("Good."), after_restart])
         restarted = engine.requests[-1]["messages"]
@@ -303,7 +322,8 @@ async def test_each_retrieval_logs_its_query_hits_tokens_added_and_time(
     line = retrieval_log(caplog)
     assert conversation in line
     assert repr(ASK_RELAY["content"]) in line
-    assert "3 snippets" in line
+    # Both relay messages, and turn 2's question and answer by "the": all fit the allowance.
+    assert "4 snippets" in line
     assert "tokens added" in line and " ms" in line
 
 
@@ -336,7 +356,7 @@ async def test_a_slow_embeddings_upstream_leaves_retrieval_to_keywords_and_says_
     embeddings: FakeLlamaServer,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    impatient = RETRIEVAL_CONFIG + "query_embedding_timeout_seconds = 0.05\n" + EMBEDDINGS_UPSTREAM
+    impatient = ALONE_CONFIG + "query_embedding_timeout_seconds = 0.05\n" + EMBEDDINGS_UPSTREAM
     async with make_proxy(tmp_path, upstreams(engine, worker, embeddings), config=impatient) as proxy:
         history = await compacted(proxy, engine, worker)
         embeddings.embeddings_delay = 0.5
@@ -378,7 +398,7 @@ async def test_a_hit_less_similar_to_the_question_than_the_relevance_floor_is_no
 ) -> None:
     # The question is half about the relay: its embedding's similarity to the relay messages' is 0.71.
     embeddings.meanings = {**RELAY_MEANING, "bind": 1}
-    config = RETRIEVAL_CONFIG + f"retrieval_relevance_floor = {floor}\n" + EMBEDDINGS_UPSTREAM
+    config = ALONE_CONFIG + f"retrieval_relevance_floor = {floor}\n" + EMBEDDINGS_UPSTREAM
     async with make_proxy(tmp_path, upstreams(engine, worker, embeddings), config=config) as proxy:
         history = await compacted(proxy, engine, worker)
         engine.reply_json(completion("Port 8443.", "Found it."))
@@ -455,3 +475,174 @@ async def test_the_retrieval_log_line_shows_which_rankings_found_the_snippets(
     await send(hybrid, None, [*history, asked])
 
     assert logged in retrieval_log(caplog)
+
+
+async def test_each_snippet_shows_its_role_and_how_many_turns_ago_it_was(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    history = await compacted(proxy, engine, worker)
+    engine.reply_json(completion("Port 8443.", "Found it."))
+
+    # The relay turn was the first; this question starts the fifth.
+    await send(proxy, None, [*history, ASK_RELAY])
+
+    added = added_to(engine.requests[-1]["messages"][-1], ASK_RELAY)
+    assert f'<passage role="assistant" turns_ago="4">\n{RELAY_ANSWER}\n</passage>' in added
+    assert f'<passage role="user" turns_ago="4">\n{RELAY_QUESTION["content"]}\n</passage>' in added
+
+
+async def test_a_match_only_in_an_old_reply_s_thinking_brings_back_that_thinking_labelled_as_reasoning(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    history = await compacted(proxy, engine, worker)
+    # "options" is only ever in the replies' thinking.
+    asked = user("What options came up?")
+    engine.reply_json(completion("Several.", "Recall."))
+
+    await send(proxy, None, [*history, asked])
+
+    added = added_to(engine.requests[-1]["messages"][-1], asked)
+    assert f'<passage role="assistant" kind="reasoning" turns_ago="4">\n{thinking(1)}\n</passage>' in added
+    assert RELAY_ANSWER not in added
+
+
+async def test_a_hit_inside_a_long_message_reaches_the_model_as_a_clip_around_the_match(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    # The relay fact sits between two runs of words the question doesn't use.
+    before = "Before settling it we compared alpha bravo charlie delta echo foxtrot golf hotel india juliet."
+    after = "Afterwards we compared kilo lima mike november oscar papa quebec romeo sierra tango too."
+    config = ALONE_CONFIG + "snippet_clip_chars = 120\n"
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=config) as proxy:
+        history = await compacted(proxy, engine, worker, f"{before} {RELAY_ANSWER} {after}")
+        engine.reply_json(completion("Port 8443.", "Found it."))
+
+        await send(proxy, None, [*history, ASK_RELAY])
+
+    added = added_to(engine.requests[-1]["messages"][-1], ASK_RELAY)
+    [clip] = re.findall(r'<passage role="assistant" turns_ago="4">\n(.*?)\n</passage>', added, re.DOTALL)
+    assert RELAY_ANSWER in clip
+    assert clip.startswith("…") and clip.endswith("…")
+    assert len(clip) <= 122
+    assert "alpha" not in clip and "tango" not in clip
+
+
+def passages(added: str) -> list[str]:
+    return re.findall(r"<passage .*?</passage>", added, re.DOTALL)
+
+
+async def test_many_matching_hits_are_cut_to_the_token_allowance_best_first(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    """With the default allowance every hit fits; with a small one only the best do, until
+    the next one wouldn't fit (sized at four characters a token)."""
+    found = {}
+    for allowance in (1000, 50):
+        (tmp_path / str(allowance)).mkdir()
+        # A clip window that fits the smaller allowance; every message here is shorter.
+        config = ALONE_CONFIG + f"retrieval_allowance_tokens = {allowance}\nsnippet_clip_chars = 100\n"
+        async with make_proxy(tmp_path / str(allowance), upstreams(engine, worker), config=config) as proxy:
+            history = await compacted(proxy, engine, worker)
+            engine.reply_json(completion("Port 8443.", "Found it."))
+            await send(proxy, None, [*history, ASK_RELAY])
+        found[allowance] = passages(added_to(engine.requests[-1]["messages"][-1], ASK_RELAY))
+
+    every, cut = found[1000], found[50]
+    assert len(every) > 3
+    assert 0 < len(cut) < len(every)
+    assert cut == every[: len(cut)]
+    assert sum(map(len, cut)) <= 50 * 4 < sum(map(len, every[: len(cut) + 1]))
+
+
+@pytest.mark.parametrize(("short_query_chars", "brought_back"), [(200, True), (5, False)])
+async def test_a_short_user_message_is_searched_with_the_model_s_reply_before_it(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer, short_query_chars: int, brought_back: bool
+) -> None:
+    # The fourth turn, the last before compaction, ends in the model offering a change.
+    offering = (user("What should we change next in this tool, you think?"), "Shall I move the relay over to a new port?")
+    # Nothing said in the turns out of view uses any of these words.
+    agreed = user("Yes, do that.")
+    config = RETRIEVAL_CONFIG + f"short_query_chars = {short_query_chars}\n"
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=config) as proxy:
+        history = await compacted(proxy, engine, worker, last_turn=offering)
+        engine.reply_json(completion("Moving it.", "Do it."))
+
+        await send(proxy, None, [*history, agreed])
+
+    added = added_to(engine.requests[-1]["messages"][-1], agreed)
+    assert (RELAY_ANSWER in added) is brought_back
+
+
+async def test_a_message_a_snippet_in_view_brought_back_is_not_retrieved_again_until_that_snippet_is_compacted_away(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    for _ in range(3):
+        worker.reply_json(fold_reply(SUMMARY))
+    history = [*await compacted(proxy, engine, worker), ASK_RELAY]
+    engine.reply_json(completion("Port 8443.", "Found it."))
+    conversation = conversation_of(await send(proxy, None, history))
+    first = added_to(engine.requests[-1]["messages"][-1], ASK_RELAY)
+    await wait_for_background(proxy)
+    # Turn 5's snippet, holding the relay messages, is still in view.
+    assert (await conversation_details(proxy, conversation))["compacted_through"] <= len(history) - 1
+    again = user("Which port did the relay listen on, again?")
+    history += [reply("Port 8443."), again]
+    engine.reply_json(completion("Still 8443.", "Same."))
+
+    await send(proxy, None, history)
+    repeated = added_to(engine.requests[-1]["messages"][-1], again)
+    await wait_for_background(proxy)
+    # Compaction has now folded turn 5 away, and its snippet with it.
+    assert (await conversation_details(proxy, conversation))["compacted_through"] > 9
+    once_more = user("And the relay port is what?")
+    history += [reply("Still 8443."), once_more]
+    engine.reply_json(completion("8443.", "Again."))
+    await send(proxy, None, history)
+    after_compaction = added_to(engine.requests[-1]["messages"][-1], once_more)
+
+    assert RELAY_ANSWER in first
+    assert RELAY_ANSWER not in repeated and RELAY_QUESTION["content"] not in repeated
+    assert RELAY_ANSWER in after_compaction
+
+
+async def test_a_short_user_message_keeps_its_own_words_after_a_long_reply(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    # A reply with more distinct words than a query is searched for, none of them used earlier.
+    long_offer = " ".join(f"option{i}" for i in range(80))
+    agreed = user("Fine, relay it.")
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=RETRIEVAL_CONFIG) as proxy:
+        history = await compacted(proxy, engine, worker, last_turn=(user("List the options, please."), long_offer))
+        engine.reply_json(completion("Relaying.", "Ok."))
+
+        await send(proxy, None, [*history, agreed])
+
+    assert RELAY_ANSWER in added_to(engine.requests[-1]["messages"][-1], agreed)
+
+
+async def test_a_message_the_snippet_of_a_request_pinned_in_view_brought_back_is_not_retrieved_again(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    for _ in range(3):
+        worker.reply_json(fold_reply(SUMMARY))
+    history = [*await compacted(proxy, engine, worker), ASK_RELAY]
+    asked_at = len(history) - 1
+    # A long agent turn answers it, compacted between its steps: the request stays pinned in view.
+    for k in range(5, 9):
+        engine.reply_json(step_reply(k))
+        conversation = conversation_of(await send(proxy, None, history))
+        history += [step(k), step_result(k)]
+        await wait_for_background(proxy)
+    assert (await conversation_details(proxy, conversation))["compacted_through"] > asked_at
+    engine.reply_json(completion("Port 8443.", "Found it."))
+    await send(proxy, None, history)
+    pinned = engine.requests[-1]["messages"][1]
+    again = user("Which port did the relay listen on, again?")
+    history += [reply("Port 8443."), again]
+    engine.reply_json(completion("Still 8443.", "Same."))
+
+    await send(proxy, None, history)
+
+    assert RELAY_ANSWER in added_to(pinned, ASK_RELAY)
+    repeated = added_to(engine.requests[-1]["messages"][-1], again)
+    assert RELAY_ANSWER not in repeated and RELAY_QUESTION["content"] not in repeated

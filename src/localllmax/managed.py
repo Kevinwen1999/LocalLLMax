@@ -39,6 +39,29 @@ class ConversationMismatch(ValueError):
 SYSTEM_ROLES = frozenset({"system", "developer"})
 
 
+class RetrievalRequest(NamedTuple):
+    """What retrieval needs for a turn that ends in a new user message: what it may search; the
+    message's text, and the text of the model's reply just before it (without its thinking);
+    and the positions of the conversation's user messages, the new one included."""
+
+    corpus: Corpus
+    user_text: str
+    reply_before: str
+    user_positions: tuple[int, ...]
+
+    def query(self, short_query_chars: int) -> str:
+        """The query (GLOSSARY.md): the user's text, then the reply before it when the text is
+        shorter than `short_query_chars`. The user's own words come first, so a long reply can't
+        crowd them out of the words searched for."""
+        if len(self.user_text) < short_query_chars and self.reply_before:
+            return f"{self.user_text}\n\n{self.reply_before}"
+        return self.user_text
+
+    def turns_ago(self, seq: int) -> int:
+        """How many turns before this one the message at `seq` was."""
+        return sum(position > seq for position in self.user_positions)
+
+
 class ManagedTurn:
     """One request in a managed conversation: the prompt the engine sees, and the recording of
     the harness's new messages with the reply, once that reply is complete."""
@@ -67,9 +90,8 @@ class ManagedTurn:
         self._extends = extends
         self._streamed = StreamedMessage()
         # Set when the turn ends in a new user message and compaction has taken messages out
-        # of view: what retrieval may search, and that message's text, the query.
-        self.corpus: Corpus | None = None
-        self.query = ""
+        # of view: what retrieval needs to answer that message.
+        self.retrieval_request: RetrievalRequest | None = None
 
     def add(self, addition: Addition) -> None:
         """Add this after the new user message's text, in the model's view of this turn and,
@@ -179,8 +201,21 @@ def _turn(
     if new and new[-1].message.get("role") == "user" and layout.start > layout.head:
         searched = branch_of.parent_id if branch_of else conversation_id
         pinned = () if layout.pinned is None else (layout.pinned,)
-        turn.corpus = Corpus(searched, range(layout.head, layout.start), pinned)
-        turn.query = message_text(new[-1].message.get("content"))
+        # A message a snippet still in view (on a turn in view, or on the request pinned there)
+        # brought back is in view already, as that snippet.
+        shown = {
+            seq
+            for at, addition in additions.items()
+            if at >= layout.start or at == layout.pinned
+            for seq in addition.sources
+        }
+        before = with_new[-2] if len(with_new) > 1 else {}
+        turn.retrieval_request = RetrievalRequest(
+            Corpus(searched, range(layout.head, layout.start), (*pinned, *sorted(shown))),
+            user_text=message_text(new[-1].message.get("content")),
+            reply_before=message_text(before.get("content")) if before.get("role") == "assistant" else "",
+            user_positions=tuple(i for i, message in enumerate(with_new) if message.get("role") == "user"),
+        )
     return turn
 
 

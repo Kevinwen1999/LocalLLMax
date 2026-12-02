@@ -69,16 +69,20 @@ In a managed conversation, the proxy on its own bringing parts of the transcript
 _Avoid_: recall, RAG, memory search
 
 **Retrieved snippet**:
-One piece of out-of-view transcript that retrieval brought back, carried in a turn's user message. It stays with that message, unchanged, until compaction folds the message away.
+One piece of out-of-view transcript that retrieval brought back, carried in a turn's user message: a clip of one message, or of its thinking, labelled with the message's role and how many turns ago it was. It stays with that message, unchanged, until compaction folds the message away; while it is in view, the message it came from is not brought back again.
 _Avoid_: chunk, context, hit (except for a search result before it is chosen)
 
 **Query**:
-The new user message retrieval searches with, by its words and by its meaning (its own embedding). The snippets it finds are stored with the query that found them.
+What retrieval searches with, by its words and by its meaning (its own embedding): the new user message, followed by the model's reply before it when the message is short. The snippets it finds are stored with the query that found them.
 _Avoid_: question (except in prose for users), prompt
 
 **Ranking**:
 One way retrieval orders the out-of-view messages for a query: by words, through the full-text index, or by meaning, through the embeddings. Retrieval merges its two rankings into one, so a message near the top of either can be brought back.
 _Avoid_: vector search, semantic search, score
+
+**Allowance**:
+The most room, in tokens, the retrieved snippets of one turn may take. Snippets go in best first until the next won't fit.
+_Avoid_: budget (that word is for thinking), limit, cap
 
 **Relevance floor**:
 How similar in meaning a hit must be to the query for retrieval to keep it. A hit below it is dropped, however well its words matched; a message not yet embedded can't be judged, so it isn't.
