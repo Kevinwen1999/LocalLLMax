@@ -189,7 +189,12 @@ def _turn(
     new = [TranscriptRow(m, h) for m, h in zip(messages[len(stored):], hashes[len(stored):])]
     # The stored copies, not the harness's: they keep each reply's thinking word for word.
     with_new = [*stored, *(row.message for row in new)]
-    additions = store.additions(conversation_id) if stored else {}
+    # A new branch's messages are its parent's, and so are what the proxy added to them: the
+    # branch's prompt is then its parent's, byte for byte, up to the branch point (ADR 0006).
+    if branch_of is not None:
+        additions = store.shared_additions(branch_of)
+    else:
+        additions = store.additions(conversation_id) if stored else {}
     prompt = model_view(with_new, global_memory=store.global_memory(), view=view, additions=additions)
     extends = branch_of.parent_id if branch_of else (conversation_id if stored else None)
     turn = ManagedTurn(
