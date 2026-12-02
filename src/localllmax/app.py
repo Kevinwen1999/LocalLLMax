@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -23,11 +23,11 @@ from localllmax.compaction import Compactor
 from localllmax.config import Config, Upstream
 from localllmax.embedding import Embedder
 from localllmax.governor import InvalidRequest, ThinkingWatcher
-from localllmax.lookup import Lookups, RoundFailed, with_lookup_tool
+from localllmax.lookup import Lookups, LookupStream, RoundFailed, with_lookup_tool
 from localllmax.managed import ConversationMismatch, ManagedTurn, plan_turn
 from localllmax.retrieval import Retrieval, Retriever, log_retrieval
 from localllmax.slot import GenerationSlot
-from localllmax.sse import SseDecoder
+from localllmax.sse import SseDecoder, encode_event
 from localllmax.store import Store
 from localllmax.tokens import RENDERING_FIELDS, count_text_tokens
 from localllmax.usage import UsageWatcher
@@ -208,10 +208,8 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                     turn.add(retrieval.addition)
             upstream_body = {**prepared.body, "messages": turn.prompt}
             # From the first compaction on, the prompt's start has changed anyway: the lookup tool
-            # joins the tools there, and stays (ADR 0007). Only where the proxy can answer it:
-            # streamed replies don't answer lookups yet (#36), and a harness must never get a
-            # call of a tool it didn't offer.
-            if profile.lookup_tool and turn.out_of_view is not None and not body.get("stream"):
+            # joins the tools there, and stays (ADR 0007).
+            if profile.lookup_tool and turn.out_of_view is not None:
                 upstream_body = with_lookup_tool(upstream_body)
                 lookups = Lookups(
                     retriever,
@@ -280,20 +278,20 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         decoder = SseDecoder()
         watcher = ThinkingWatcher(config.thinking, profile.name, prepared)
 
-        async def end_thinking() -> None:
+        async def end_thinking(completion_id: str | None) -> None:
             # One control endpoint serves both APIs: it finds the generation by completion id.
             try:
                 control = await client.post(
                     f"{upstream_url}/v1/chat/completions/control",
-                    json={"id": watcher.completion_id, "action": "reasoning_end"},
+                    json={"id": completion_id, "action": "reasoning_end"},
                 )
             except httpx.TransportError as exc:
-                log.warning("could not end thinking for completion %s: %s", watcher.completion_id, exc)
+                log.warning("could not end thinking for completion %s: %s", completion_id, exc)
                 return
             if control.status_code != 200:
                 log.warning(
                     "engine refused to end thinking for completion %s: HTTP %d %s",
-                    watcher.completion_id,
+                    completion_id,
                     control.status_code,
                     control.text[:200],
                 )
@@ -307,7 +305,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                         if turn is not None:
                             turn.observe(event)
                         if prepared.thinking_on and watcher.observe(event):
-                            await end_thinking()
+                            await end_thinking(watcher.completion_id)
                     yield data
                 if turn is not None and turn.record_streamed():
                     after_recording(turn, upstream_url, upstream_body)
@@ -317,9 +315,49 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             # Only once the reply is whole, and after the turn is recorded and the slot is free.
             await usage.log(count_tokens)
 
+        async def open_round(messages: list[dict[str, Any]]) -> httpx.Response:
+            """Stream one more round of the reply, for the model's view with its lookup rounds."""
+            round_request = client.build_request(
+                "POST", f"{upstream_url}{api.path}", json={**upstream_body, "messages": messages}
+            )
+            return await client.send(round_request, stream=True)
+
+        def observe_round() -> Callable[[dict[str, Any]], Awaitable[None]]:
+            """What sees one round's events from the engine: the slot names the generation now
+            running for requests waiting behind it, and the thinking governor watches it (each
+            round on its own, for now: #37)."""
+            round_watcher = ThinkingWatcher(config.thinking, profile.name, prepared)
+
+            async def observe(event: dict[str, Any]) -> None:
+                hold.completion_id = event.get("id") or hold.completion_id
+                if prepared.thinking_on and round_watcher.observe(event):
+                    await end_thinking(round_watcher.completion_id)
+
+            return observe
+
+        async def relay_with_lookups(lookups: Lookups, turn: ManagedTurn) -> AsyncIterator[bytes]:
+            stream = LookupStream(lookups, reply, upstream_body["messages"], open_round, observe_round)
+            try:
+                async for event in stream.events():
+                    if isinstance(event, dict):
+                        usage.observe(event)
+                    yield encode_event(event)
+                recorded = stream.message is not None and turn.record_reply(
+                    stream.message, addition=lookups.addition(seen=stream.seen)
+                )
+                if recorded:
+                    after_recording(turn, upstream_url, upstream_body)
+            finally:
+                await stream.aclose()
+                hold.release()
+            await usage.log(count_tokens)
+
         # The background release covers a client that disconnects before the relay starts.
         return StreamingResponse(
-            relay(), media_type="text/event-stream", headers=reply_headers, background=BackgroundTask(hold.release)
+            relay() if lookups is None or turn is None else relay_with_lookups(lookups, turn),
+            media_type="text/event-stream",
+            headers=reply_headers,
+            background=BackgroundTask(hold.release),
         )
 
     async def chat_completions(request: Request) -> Response:

@@ -23,11 +23,33 @@ from starlette.routing import Route
 
 
 @dataclass
+class HeldStream:
+    """A streamed reply that sends its first `held_after` events, then waits until `release` is
+    set before sending the rest; `holding` is set once it waits. Sent through RoutingTransport as
+    it goes, so a test can see what the proxy relays while the engine is still generating."""
+
+    events: list[dict[str, Any]]
+    held_after: int
+    holding: asyncio.Event = field(default_factory=asyncio.Event)
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def body(self) -> AsyncIterator[bytes]:
+        for i, event in enumerate(self.events):
+            if i == self.held_after:
+                self.holding.set()
+                await self.release.wait()
+            yield sse(event)
+        yield b"data: [DONE]\n\n"
+
+
+@dataclass
 class _Reply:
     status: int = 200
     body: dict[str, Any] | None = None
     stream_events: list[dict[str, Any]] | None = None
     delay: float = 0.0
+    held: HeldStream | None = None
+    connection_fails: bool = False
 
 
 @dataclass
@@ -67,6 +89,34 @@ class FakeLlamaServer:
 
     def reply_stream(self, events: list[dict[str, Any]], *, delay: float = 0.0) -> None:
         self._replies.append(_Reply(stream_events=events, delay=delay))
+
+    def reply_held_stream(self, events: list[dict[str, Any]], *, held_after: int) -> HeldStream:
+        """Script a streamed reply that holds after `held_after` events (see HeldStream); it
+        needs RoutingTransport, which sends it as it goes."""
+        held = HeldStream(events, held_after)
+        self._replies.append(_Reply(stream_events=events, held=held))
+        return held
+
+    def fail_connection(self) -> None:
+        """Script the next request to fail as if the server went away (needs RoutingTransport)."""
+        self._replies.append(_Reply(connection_fails=True))
+
+    def connection_fails(self, request: httpx.Request) -> bool:
+        """Whether the next request fails to connect (recording it), as fail_connection scripted."""
+        if not self._replies or not self._replies[0].connection_fails:
+            return False
+        self._replies.pop(0)
+        self.requests.append(json.loads(request.content))
+        self.paths.append(request.url.path)
+        return True
+
+    def take_held_stream(self, request: httpx.Request) -> HeldStream | None:
+        """The held stream scripted next, recording its request, if the next reply is one."""
+        if not self._replies or self._replies[0].held is None:
+            return None
+        self.requests.append(json.loads(request.content))
+        self.paths.append(request.url.path)
+        return self._replies.pop(0).held
 
     def app(self) -> Starlette:
         return Starlette(
@@ -201,9 +251,16 @@ class RoutingTransport(httpx.AsyncBaseTransport):
     fakes each record only their own requests."""
 
     def __init__(self, servers: dict[str, FakeLlamaServer]) -> None:
+        self._servers = servers
         self._transports = {host: httpx.ASGITransport(app=server.app()) for host, server in servers.items()}
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        server = self._servers.get(request.url.host)
+        if server is not None and server.connection_fails(request):
+            raise httpx.ConnectError("connection refused", request=request)
+        # httpx's ASGI transport hands back a whole response; a held stream goes as it's made.
+        if server is not None and (held := server.take_held_stream(request)) is not None:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_Body(held.body()))
         transport = self._transports.get(request.url.host)
         if transport is None:
             # A host with no fake behaves like a llama-server that isn't running.
@@ -246,6 +303,17 @@ class HeldEngine:
             self.holding.set()
             await self.release.wait()
         return httpx.Response(200, json=HELD_REPLY)
+
+
+class _Body(httpx.AsyncByteStream):
+    """An httpx response body made from an async generator of bytes."""
+
+    def __init__(self, chunks: AsyncIterator[bytes]) -> None:
+        self._chunks = chunks
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._chunks:
+            yield chunk
 
 
 class _HeldStream(httpx.AsyncByteStream):

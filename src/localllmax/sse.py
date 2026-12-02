@@ -1,4 +1,5 @@
-"""Decoding the JSON events in a server-sent-events stream as its bytes pass through."""
+"""Decoding the JSON events in a server-sent-events stream as its bytes pass through, and
+encoding the events the proxy sends itself."""
 
 from __future__ import annotations
 
@@ -30,3 +31,9 @@ class SseDecoder:
                 if isinstance(event, dict):
                     events.append(event)
         return events
+
+
+def encode_event(event: dict[str, Any] | str) -> bytes:
+    """One event of a Chat Completions stream: a JSON object, or the literal [DONE] that ends it."""
+    data = event if isinstance(event, str) else json.dumps(event, ensure_ascii=False)
+    return f"data: {data}\n\n".encode()

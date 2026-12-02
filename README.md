@@ -138,8 +138,9 @@ the ten best by meaning. Snippets stored before scores were recorded show an emp
 
 A reply the model gave after using the lookup tool has an entry of `kind` `lookups` instead, on
 the reply's own position: `rounds`, the hidden calls and results exactly as the model saw them
-before the reply, and `lookups`, each call's `query`, its `result` and its `snippets` (with
-sources and scores, as above).
+before the reply, `lookups`, each call's `query`, its `result` and its `snippets` (with
+sources and scores, as above), and `seen`: for a streamed reply, the last round's message as the
+model gave it, which the model's view holds in place of the transcript's (`null` otherwise).
 
 ```json
 {"conversation_id": "c-…", "messages": [...], "additions": [
@@ -243,9 +244,17 @@ the reply ends there. The **lookup rounds** are stored beside the reply and put 
 byte for byte, on every later request, until compaction folds the reply away; they are never
 folded themselves, branches carry them, and deleting the conversation deletes them. Each round
 logs one line with its queries, snippets, tokens added and time. Set `lookup_tool = false` on a
-profile to turn it off; requests are then as with retrieval alone. For now the tool is offered
-on non-streamed requests only, the ones whose replies the proxy can answer it in; streamed
-requests don't carry it.
+profile to turn it off; requests are then as with retrieval alone.
+
+A streamed reply that may look things up reaches the harness as one stream, relayed event by
+event: thinking and text from every round as they arrive (each round's set apart from the last
+by a blank line), tool calls held until the model's
+message ends and then sent whole (or dropped, if the message also called lookup), one completion
+id, one finish at the very end, and usage summed over every round in the final usage. The
+transcript records the reply as the harness heard it, every round's text; the model's view keeps
+each round's own. The generation slot stays held for the whole reply, and a harness that leaves
+in the middle frees it, with nothing recorded. Before the first compaction, or with
+`lookup_tool = false`, a streamed reply passes through as the engine sends it.
 
 Every transcript message is stored ready for retrieval. Each message goes into a
 **full-text index** (SQLite FTS5, thinking included) as it is recorded. In the background after the reply, the embeddings
