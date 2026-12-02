@@ -3,7 +3,9 @@ and when to end thinking early because the reasoning is looping."""
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,6 +16,7 @@ from localllmax.config import (
     ThinkingSettings,
 )
 from localllmax.replies import completion_id, streamed_reasoning, whole_reasoning
+from localllmax.text import estimated_tokens
 
 log = logging.getLogger("localllmax.governor")
 
@@ -225,9 +228,63 @@ def _level_for_budget(thinking: ThinkingSettings, budget: Any) -> str:
     return thinking_levels[-1][1]
 
 
+class RoundLimits:
+    """What one reply's output cap and reasoning budget leave for its next lookup round, as its
+    rounds spend them (ADR 0007): the harness's cap and the reasoning budget cover the whole
+    reply, so each later round asks the engine only for what the earlier ones left, the budget
+    shrunk again to leave the answer its room within what is left of the cap. `count_tokens`
+    sizes a round's reasoning with the engine's tokenizer (None if it can't)."""
+
+    def __init__(
+        self,
+        thinking: ThinkingSettings,
+        prepared: PreparedRequest,
+        count_tokens: Callable[[str], Awaitable[int | None]],
+    ) -> None:
+        self._answer_room = thinking.answer_room
+        self._cap = prepared.output_cap
+        self._budget = prepared.budget_tokens
+        self._count_tokens = count_tokens
+        self._generated = 0
+        self._reasoned = 0
+
+    async def spend(self, generated_tokens: int | None, message: dict[str, Any]) -> None:
+        """Count one finished round, whose model message is `message`: the tokens it generated,
+        thinking included (as the engine reported them), and its thinking."""
+        reasoning = message.get("reasoning_content") or ""
+        reasoned = (await self._count_tokens(reasoning) or estimated_tokens(reasoning)) if reasoning else 0
+        self._reasoned += reasoned
+        if generated_tokens is None:
+            # The engine reported no count: the thinking, and an estimate of the rest it said.
+            said = json.dumps([message.get("content") or "", message.get("tool_calls") or []], ensure_ascii=False)
+            generated_tokens = reasoned + estimated_tokens(said)
+        self._generated += generated_tokens
+
+    @property
+    def used_up(self) -> bool:
+        """The output cap has nothing left for another round."""
+        return self._cap is not None and self._generated >= self._cap
+
+    def next_round(self, body: dict[str, Any]) -> dict[str, Any]:
+        """The fields of the request that the next round asks the engine with: the request's own
+        output cap fields lowered to what is left, and the reasoning budget to what is left."""
+        fields: dict[str, Any] = {}
+        left = None if self._cap is None else self._cap - self._generated
+        if left is not None:
+            fields.update({field: left for field in CHAT_COMPLETIONS_CAP_FIELDS if field in body})
+        if "reasoning_budget_tokens" in body:
+            budget = max(0, self._budget - self._reasoned)
+            if left is not None:
+                budget = self._answer_room.budget_within(budget, left)
+            # A spent budget still asks for one token: what the engine does with 0 isn't pinned down.
+            fields["reasoning_budget_tokens"] = max(1, budget)
+        return fields
+
+
 class ThinkingWatcher:
-    """Watches one reply's reasoning: reports a loop (at most once, streams only) and logs
-    when the reasoning budget ran out."""
+    """Watches one reply's reasoning, across its lookup rounds: reports a loop (at most once,
+    streams only) and logs when the reasoning budget ran out. Its completion id is the round
+    now generating, the one to end thinking in."""
 
     def __init__(self, settings: ThinkingSettings, profile_name: str, prepared: PreparedRequest) -> None:
         self._settings = settings
@@ -259,8 +316,14 @@ class ThinkingWatcher:
             self._add_reasoning(reasoning)
 
     def _note_id(self, payload: dict[str, Any]) -> None:
-        if self.completion_id is None:
-            self.completion_id = completion_id(payload)
+        # The generation now running: across a reply's lookup rounds, the latest round's.
+        now = completion_id(payload) or self.completion_id
+        if now != self.completion_id and self._loop_ended:
+            # A loop ended in an earlier round: the new round is watched afresh, so a loop in it
+            # is ended too, and the ended one's repeats don't count against it.
+            self._loop_ended = False
+            self._window = ""
+        self.completion_id = now
 
     def _add_reasoning(self, text: str) -> None:
         self._reasoning_chars += len(text)

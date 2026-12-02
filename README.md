@@ -243,7 +243,12 @@ reached; answer from what you have"; if the model calls yet again, those calls a
 the reply ends there. The **lookup rounds** are stored beside the reply and put back before it,
 byte for byte, on every later request, until compaction folds the reply away; they are never
 folded themselves, branches carry them, and deleting the conversation deletes them. Each round
-logs one line with its queries, snippets, tokens added and time. Set `lookup_tool = false` on a
+logs one line with its queries, snippets, tokens added and time. The harness's output cap and
+the reasoning budget cover the whole reply, not each round: a later round asks the engine only
+for what the earlier rounds left (the budget again shrunk to leave the answer its room), and a
+round that uses up the cap ends the reply on it (`finish_reason: length`). The loop detector
+watches the thinking across rounds and ends it in whichever round loops, and the usage log line
+and the output-cap warning describe the whole reply. Set `lookup_tool = false` on a
 profile to turn it off; requests are then as with retrieval alone.
 
 A streamed reply that may look things up reaches the harness as one stream, relayed event by

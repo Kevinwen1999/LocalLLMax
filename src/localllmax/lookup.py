@@ -16,10 +16,11 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 
+from localllmax.governor import RoundLimits
 from localllmax.managed import OutOfView, StreamedMessage
 from localllmax.replies import first_choice
 from localllmax.retrieval import Retriever
@@ -49,6 +50,8 @@ LOOKUP_TOOL = {
     },
 }
 LIMIT_REACHED = "lookup limit reached; answer from what you have"
+# The finish of a reply whose rounds used up the harness's output cap (Chat Completions').
+CAP_REACHED = "length"
 # A call whose arguments aren't a JSON object with a string `query`.
 NO_QUERY = "The lookup needs a `query` string."
 
@@ -71,20 +74,31 @@ class RoundFailed(Exception):
         self.response = response
 
 
+class Ending(NamedTuple):
+    """How a reply ends early, with a round that called lookup: on the output cap (`finish`
+    "length"), or, past the lookup limit, as the harness's calls left in its message end it
+    (`finish` None)."""
+
+    finish: str | None
+
+
 class Lookups:
     """The lookups of one reply: each round's hidden messages, what each call found, and the
     usage of every round so far. `shown` are the out-of-view messages already in this turn's
-    view as snippets (retrieval's, on its user message); no lookup brings them back again."""
+    view as snippets (retrieval's, on its user message); no lookup brings them back again.
+    `limits` keeps what the reply's output cap and reasoning budget have left for its rounds."""
 
     def __init__(
         self,
         retriever: Retriever,
         out_of_view: OutOfView,
+        limits: RoundLimits,
         *,
         limit: int,
         conversation_id: str,
         shown: tuple[int, ...] = (),
     ) -> None:
+        self._limits = limits
         self._retriever = retriever
         self._out_of_view = out_of_view
         self._limit = limit
@@ -93,51 +107,84 @@ class Lookups:
         self._rounds: list[dict[str, Any]] = []
         self._lookups: list[Lookup] = []
         self._sources: list[int] = []
-        self._usage: dict[str, Any] = {}
+        self._counts: dict[str, dict[str, Any]] = {"usage": {}, "timings": {}}
+        self._first_id: str | None = None
         self._calls = 0
 
     async def run(
         self,
         payload: dict[str, Any],
-        messages: list[dict[str, Any]],
-        generate: Callable[[list[dict[str, Any]]], Awaitable[httpx.Response]],
+        body: dict[str, Any],
+        send: Callable[[dict[str, Any]], Awaitable[httpx.Response]],
+        observe: Callable[[dict[str, Any]], None] = lambda payload: None,
     ) -> dict[str, Any]:
-        """The reply the harness gets, from the engine's first round (`payload`, for the model's
-        view `messages`): while the model's message calls lookup, answer it and generate the next
-        round, each seeing the lookup rounds before it. The last round's reply, with usage
-        summed over every round. Raises RoundFailed if the engine refuses a later round."""
+        """The reply the harness gets, from the engine's first round (`payload`, for the request
+        `body`): while the model's message calls lookup, answer it and `send` the next round's
+        request, which sees the lookup rounds before it and asks for what the reply's output cap
+        and reasoning budget have left. The last round's reply, as one reply: the first round's
+        completion id, and token counts summed over every round. A round that ends the reply
+        (it used up the cap, or calls past the limit) ends it without its lookup calls. `observe`
+        sees every round's reply. Raises RoundFailed if the engine refuses a later round."""
         self.count_usage(payload)
+        observe(payload)
+        messages = body["messages"]
         while lookup_calls(message := first_choice(payload).get("message") or {}):
-            if self.past_the_limit:
-                # The model was told the limit is reached, and still calls: end the reply here.
-                payload = without_lookup_calls(payload)
+            if (ending := await self.end_of_round(message, generated_tokens(payload))) is not None:
+                payload = without_lookup_calls(payload, finish=ending.finish)
                 break
             messages = [*messages, *await self.answer(message)]
-            response = await generate(messages)
+            response = await send(self.round_request(body, messages))
             if response.status_code != 200:
                 raise RoundFailed(response)
             payload = response.json()
             self.count_usage(payload)
-        return {**payload, "usage": self.usage} if self.usage else payload
+            observe(payload)
+        return self.as_one_reply(payload)
+
+    async def end_of_round(self, message: dict[str, Any], generated: int | None) -> Ending | None:
+        """Count a round whose message called lookup against the reply's output cap and
+        reasoning budget; how the reply ends with it, or None if the next round goes ahead."""
+        await self._limits.spend(generated, message)
+        if self._limits.used_up:
+            return Ending(CAP_REACHED)
+        if self._calls > self._limit:
+            # The model was told the limit is reached, and still calls.
+            return Ending(None)
+        return None
+
+    def round_request(self, body: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, Any]:
+        """The next round's request: `body` for the model's view `messages`, asking only for what
+        the reply's output cap and reasoning budget have left."""
+        return {**body, **self._limits.next_round(body), "messages": messages}
 
     @property
-    def past_the_limit(self) -> bool:
-        """The model has been told the limit is reached: a reply still calling lookup ends."""
-        return self._calls > self._limit
+    def earlier_thinking(self) -> str:
+        """The thinking of the rounds before the reply's last, which the harness of a whole
+        reply never sees but the reply's output cap counted; each round's apart from the last."""
+        thoughts = (message.get("reasoning_content") or "" for message in self._rounds if message["role"] == "assistant")
+        return "\n\n".join(thought for thought in thoughts if thought)
 
-    @property
-    def usage(self) -> dict[str, Any]:
-        """The token counts of every round so far, summed."""
-        return dict(self._usage)
+    def as_one_reply(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """A round's reply or event as part of the whole reply: the first round's completion id,
+        and the token counts it carries summed over every round."""
+        whole = {**payload, "id": self._first_id} if self._first_id and "id" in payload else dict(payload)
+        for field, summed in self._counts.items():
+            if field in payload and summed:
+                whole[field] = dict(summed)
+        return whole
 
     def count_usage(self, payload: dict[str, Any]) -> None:
         """Add one round's token counts (from a reply, or a streamed event carrying them) to the
-        reply's; other usage fields are the last round's."""
-        for key, value in (payload.get("usage") or {}).items():
-            if isinstance(value, int) and not isinstance(value, bool):
-                self._usage[key] = (self._usage.get(key) or 0) + value
-            else:
-                self._usage[key] = value
+        reply's: `usage`, and the engine's `timings` (counts and times; its rates are the last
+        round's, as are any other fields)."""
+        self._first_id = self._first_id or payload.get("id")
+        for field, summed in self._counts.items():
+            for key, value in (payload.get(field) or {}).items():
+                adds_up = isinstance(value, (int, float)) and not isinstance(value, bool)
+                if adds_up and (field == "usage" or key.endswith("_n") or key.endswith("_ms")) and "per" not in key:
+                    summed[key] = (summed.get(key) or 0) + value
+                else:
+                    summed[key] = value
 
     async def answer(self, message: dict[str, Any]) -> list[dict[str, Any]]:
         """The hidden messages for one round: the model's message with only its lookup calls
@@ -199,22 +246,25 @@ class LookupStream:
     and the next round streamed on; otherwise the harness's calls go out whole, then one finish,
     with usage summed over every round. Every event carries the first round's completion id.
 
-    `open_round` streams one more round for the model's view so far; `observe_round` gives, for
-    each round, what sees its events from the engine (the slot and the thinking governor)."""
+    `first` is the engine's stream for the request `body`; `open_round` streams one more
+    round's request (which sees the lookup rounds so far and asks for what the reply's output
+    cap and reasoning budget have left); `observe` sees every round's events from the engine
+    (the slot and the thinking governor, which watches across rounds)."""
 
     def __init__(
         self,
         lookups: Lookups,
         first: httpx.Response,
-        messages: list[dict[str, Any]],
-        open_round: Callable[[list[dict[str, Any]]], Awaitable[httpx.Response]],
-        observe_round: Callable[[], Callable[[dict[str, Any]], Awaitable[None]]],
+        body: dict[str, Any],
+        open_round: Callable[[dict[str, Any]], Awaitable[httpx.Response]],
+        observe: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> None:
         self._lookups = lookups
         self._response = first
-        self._messages = messages
+        self._body = body
+        self._messages = body["messages"]
         self._open_round = open_round
-        self._observe_round = observe_round
+        self._observe = observe
         self._completion_id: str | None = None
         # Whether the harness has had an event yet: only the first keeps the engine's role delta.
         self._opened = False
@@ -233,14 +283,13 @@ class LookupStream:
         A stream that breaks off ends without it, as the engine's would; a later round the engine
         refuses or can't be reached for ends with an error event."""
         while True:
-            observe = self._observe_round()
             streamed = StreamedMessage()
             held: list[dict[str, Any]] = []
             decoder = SseDecoder()
             try:
                 async for data in self._response.aiter_bytes():
                     for event in decoder.feed(data):
-                        await observe(event)
+                        await self._observe(event)
                         self._completion_id = self._completion_id or event.get("id")
                         if "error" in event:
                             yield event
@@ -259,8 +308,13 @@ class LookupStream:
             if not streamed.finished:
                 return
             message = streamed.message()
-            if not lookup_calls(message) or self._lookups.past_the_limit:
+            if not lookup_calls(message):
                 async for last in self._ending(message, held):
+                    yield last
+                return
+            generated = next((n for event in reversed(held) if (n := generated_tokens(event)) is not None), None)
+            if (ending := await self._lookups.end_of_round(message, generated)) is not None:
+                async for last in self._ending(message, held, finish=ending.finish):
                     yield last
                 return
             self._messages = [*self._messages, *await self._lookups.answer(message)]
@@ -269,7 +323,7 @@ class LookupStream:
                 if "".join(heard)
             }
             try:
-                self._response = await self._open_round(self._messages)
+                self._response = await self._open_round(self._lookups.round_request(self._body, self._messages))
             except httpx.TransportError as exc:
                 yield _unavailable(exc)
                 return
@@ -303,8 +357,11 @@ class LookupStream:
         relayed["choices"] = [{**choice, "delta": kept, "finish_reason": None}]
         return self._as_first_round(relayed)
 
-    async def _ending(self, message: dict[str, Any], held: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any] | str]:
-        """The end of the reply: the harness's tool calls whole, then the held finish and usage."""
+    async def _ending(
+        self, message: dict[str, Any], held: list[dict[str, Any]], *, finish: str | None = None
+    ) -> AsyncIterator[dict[str, Any] | str]:
+        """The end of the reply: the harness's tool calls whole, then the held finish (`finish`
+        in its place, if given) and usage."""
         last_round, dropped = _without_lookup_calls_in(message)
         calls = last_round.get("tool_calls") or []
         # The transcript holds the reply as the harness heard it, every round's thinking and
@@ -322,11 +379,9 @@ class LookupStream:
             choice = first_choice(event)
             ending: dict[str, Any] = {**event}
             if event.get("choices"):
-                finish = _finish(choice.get("finish_reason"), last_round, dropped)
-                ending["choices"] = [{**choice, "delta": {}, "finish_reason": finish}]
-            if "usage" in event:
-                ending["usage"] = self._lookups.usage
-            yield self._as_first_round(ending)
+                ending_finish = finish or _finish(choice.get("finish_reason"), last_round, dropped)
+                ending["choices"] = [{**choice, "delta": {}, "finish_reason": ending_finish}]
+            yield self._as_first_round(self._lookups.as_one_reply(ending))
         yield "[DONE]"
 
     def _as_first_round(self, event: dict[str, Any]) -> dict[str, Any]:
@@ -367,13 +422,23 @@ def _finish(finish: str | None, message: dict[str, Any], dropped: bool) -> str |
     return "tool_calls" if message.get("tool_calls") else "stop"
 
 
-def without_lookup_calls(payload: dict[str, Any]) -> dict[str, Any]:
-    """The reply with the lookup calls taken out of its message: for a model that still calls
-    after the limit, so the harness never sees them."""
+def without_lookup_calls(payload: dict[str, Any], *, finish: str | None = None) -> dict[str, Any]:
+    """The reply with the lookup calls taken out of its message, so the harness never sees
+    them: for a model that still calls after the limit, or a round that used up the output cap
+    (which ends the reply on the cap, `finish`)."""
     choice = first_choice(payload)
     message, dropped = _without_lookup_calls_in(choice.get("message") or {})
-    finish = _finish(choice.get("finish_reason"), message, dropped)
+    finish = finish or _finish(choice.get("finish_reason"), message, dropped)
     return {**payload, "choices": [{**choice, "message": message, "finish_reason": finish}]}
+
+
+def generated_tokens(payload: dict[str, Any]) -> int | None:
+    """How many tokens a round generated, thinking included, as the engine reported them in a
+    reply or in a stream's final event; None if it didn't."""
+    usage = payload.get("usage") or {}
+    timings = payload.get("timings") or {}
+    count = usage.get("completion_tokens", timings.get("predicted_n"))
+    return count if isinstance(count, int) else None
 
 
 def _name(call: Any) -> str | None:
