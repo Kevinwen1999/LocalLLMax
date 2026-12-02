@@ -59,6 +59,12 @@ class UsageWatcher:
         """Take a whole non-streamed reply."""
         self._observe(payload, whole_reasoning(payload))
 
+    def observe_reasoning(self, reasoning: str) -> None:
+        """Take thinking the reply's output cap counted but its payload doesn't carry: a whole
+        reply's earlier lookup rounds', kept apart from the thinking that follows."""
+        if reasoning and self._prepared.thinking_on:
+            self._reasoning.append(f"{reasoning}\n\n")
+
     def _observe(self, payload: dict[str, Any], reasoning: str) -> None:
         if self._completion_id is None:
             self._completion_id = completion_id(payload)

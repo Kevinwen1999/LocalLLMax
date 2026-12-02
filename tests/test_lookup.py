@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from tests.conversations import completion, conversation_of, reply, send, transc
 from tests.fakes import FakeLlamaServer, parse_sse
 from tests.harness import LeavingHarness
 from tests.retrieving import ALONE_CONFIG, ASK_RELAY, LOOKUP_CONFIG, RELAY_ANSWER, compacted
+from tests.samples import LOOPING
 
 LOOKUP = "lookup_earlier_conversation"
 LIMIT_REACHED = "lookup limit reached; answer from what you have"
@@ -115,6 +117,8 @@ async def test_a_lookup_then_an_answer_reaches_the_harness_as_one_reply_with_usa
     assert "tool_calls" not in message
     assert payload["choices"][0]["finish_reason"] == "stop"
     assert payload["usage"] == usage(100 + 120, 5 + 7)
+    # One reply, named as its first round was, as a streamed reply's events are.
+    assert payload["id"] == "chatcmpl-lookup"
     assert LOOKUP not in json.dumps(payload)
 
 
@@ -615,3 +619,149 @@ async def test_a_streamed_reply_whose_later_round_cant_reach_the_engine_ends_wit
     last = events[-1]
     assert isinstance(last, dict) and "unavailable" in last["error"]["message"]
     assert len(await transcript(proxy, conversation["id"])) == conversation["message_count"]
+
+
+async def test_a_later_round_gets_only_the_reasoning_budget_the_earlier_rounds_left(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    history = [*await compacted(proxy, engine, worker), ASK_AGAIN]
+    # Round one thinks three words: three tokens to the fake engine's tokenizer.
+    engine.reply_json(calls(lookup("relay port"), thought="Let me look."))
+    engine.reply_json(answered(LOOKED_UP_ANSWER))
+
+    await send(proxy, None, history)
+
+    first, second = engine.requests[-2:]
+    assert second["reasoning_budget_tokens"] == first["reasoning_budget_tokens"] - 3
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_later_round_asks_only_for_what_the_output_cap_has_left(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer, stream: bool
+) -> None:
+    history = [*await compacted(proxy, engine, worker), ASK_AGAIN]
+    if stream:
+        engine.reply_stream([*LOOKUP_ROUND[:-1], engine_event(finish="tool_calls", tokens=usage(100, 600))])
+        engine.reply_stream(ANSWER_ROUND)
+    else:
+        engine.reply_json({**calls(lookup("relay port")), "usage": usage(100, 600)})
+        engine.reply_json(answered(LOOKED_UP_ANSWER))
+
+    await send(proxy, None, history, max_tokens=1000, stream=stream)
+
+    first, second = engine.requests[-2:]
+    assert first["max_tokens"] == 1000
+    assert second["max_tokens"] == 400
+    assert second["reasoning_budget_tokens"] <= 400
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_lookup_round_that_uses_up_the_output_cap_ends_the_reply_on_it(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer, stream: bool
+) -> None:
+    history = [*await compacted(proxy, engine, worker), ASK_AGAIN]
+    requests_before = len(engine.requests)
+    if stream:
+        engine.reply_stream([*LOOKUP_ROUND[:-1], engine_event(finish="tool_calls", tokens=usage(100, 1000))])
+    else:
+        engine.reply_json({**calls(lookup("relay port")), "usage": usage(100, 1000)})
+
+    response = await send(proxy, None, history, max_tokens=1000, stream=stream)
+
+    # No second round: nothing is left for it.
+    assert len(engine.requests) == requests_before + 1
+    assert LOOKUP not in response.text
+    if stream:
+        events = events_of(response.content)
+        assert [e["choices"][0]["finish_reason"] for e in events if e["choices"][0]["finish_reason"]] == ["length"]
+    else:
+        assert response.json()["choices"][0]["finish_reason"] == "length"
+
+
+async def test_reasoning_that_loops_across_a_round_boundary_is_ended_in_the_round_it_loops_in(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    history = [*await compacted(proxy, engine, worker), ASK_AGAIN]
+    # Each round on its own repeats too little to look like a loop; the two together do.
+    half = LOOPING[:6]
+    engine.reply_stream(
+        [
+            *(engine_event({"reasoning_content": piece}) for piece in half),
+            *call_deltas("call_lookup_1", LOOKUP, {"query": "relay port"}),
+            engine_event(finish="tool_calls", tokens=usage(100, 5)),
+        ]
+    )
+    engine.reply_stream(
+        [
+            *(engine_event({"reasoning_content": piece}, completion_id="chatcmpl-r2") for piece in half),
+            engine_event({"content": "Port 8443."}, completion_id="chatcmpl-r2"),
+            engine_event(finish="stop", completion_id="chatcmpl-r2", tokens=usage(120, 7)),
+        ]
+    )
+
+    assert (await send(proxy, None, history, stream=True)).status_code == 200
+
+    assert engine.control_calls == [{"id": "chatcmpl-r2", "action": "reasoning_end"}]
+
+
+async def test_the_output_cap_warning_describes_the_whole_reply(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    history = [*await compacted(proxy, engine, worker), ASK_AGAIN]
+    engine.reply_json({**calls(lookup("relay port"), thought="Let me look."), "usage": usage(100, 300)})
+    ended = answered("The relay", tokens=700)
+    ended["choices"][0]["finish_reason"] = "length"
+    engine.reply_json(ended)
+    caplog.set_level(logging.INFO, logger="localllmax.usage")
+
+    await send(proxy, None, history, max_tokens=1000)
+
+    [counts] = [r.getMessage() for r in caplog.records if "prompt_tokens=" in r.getMessage()]
+    assert "completion_tokens=1000" in counts and "max_tokens=1000" in counts
+    [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    # "Let me look." and "Now I know.": both rounds' thinking, six tokens.
+    assert "thinking_tokens=6" in warning
+
+
+async def test_a_streamed_reply_without_usage_logs_the_whole_reply_s_counts_from_its_timings(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    history = [*await compacted(proxy, engine, worker), ASK_AGAIN]
+    # The harness asked for no usage: each round's counts come only in the engine's timings.
+    timed = [{**event, "timings": {"cache_n": 90, "prompt_n": 10, "predicted_n": n}} for event, n in ((LOOKUP_ROUND[-1], 5), (ANSWER_ROUND[-1], 7))]
+    for round_events, last in ((LOOKUP_ROUND, timed[0]), (ANSWER_ROUND, timed[1])):
+        engine.reply_stream([*round_events[:-1], {k: v for k, v in last.items() if k != "usage"}])
+    caplog.set_level(logging.INFO, logger="localllmax.usage")
+
+    body = (await send(proxy, None, history, stream=True)).content
+
+    assert events_of(body)[-1]["timings"] == {"cache_n": 180, "prompt_n": 20, "predicted_n": 12}
+    [counts] = [r.getMessage() for r in caplog.records if "prompt_tokens=" in r.getMessage()]
+    assert "completion_tokens=12" in counts
+
+
+async def test_a_loop_in_a_later_round_is_ended_too(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    history = [*await compacted(proxy, engine, worker), ASK_AGAIN]
+    engine.reply_stream(
+        [
+            *(engine_event({"reasoning_content": piece}) for piece in LOOPING),
+            *call_deltas("call_lookup_1", LOOKUP, {"query": "relay port"}),
+            engine_event(finish="tool_calls", tokens=usage(100, 5)),
+        ]
+    )
+    engine.reply_stream(
+        [
+            *(engine_event({"reasoning_content": piece}, completion_id="chatcmpl-r2") for piece in LOOPING),
+            engine_event({"content": "Port 8443."}, completion_id="chatcmpl-r2"),
+            engine_event(finish="stop", completion_id="chatcmpl-r2", tokens=usage(120, 7)),
+        ]
+    )
+
+    assert (await send(proxy, None, history, stream=True)).status_code == 200
+
+    assert engine.control_calls == [
+        {"id": "chatcmpl-r1", "action": "reasoning_end"},
+        {"id": "chatcmpl-r2", "action": "reasoning_end"},
+    ]

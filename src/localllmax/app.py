@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -22,7 +22,7 @@ from localllmax.background import BackgroundJobs
 from localllmax.compaction import Compactor
 from localllmax.config import Config, Upstream
 from localllmax.embedding import Embedder
-from localllmax.governor import InvalidRequest, ThinkingWatcher
+from localllmax.governor import InvalidRequest, RoundLimits, ThinkingWatcher
 from localllmax.lookup import Lookups, LookupStream, RoundFailed, with_lookup_tool
 from localllmax.managed import ConversationMismatch, ManagedTurn, plan_turn
 from localllmax.retrieval import Retrieval, Retriever, log_retrieval
@@ -177,6 +177,13 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         upstream_url = profile.upstream.url
         hold = generation_slot.hold(profile.name)
 
+        async def count_tokens(text: str) -> int | None:
+            # Sizes a warning or a lookup round's thinking, so it may never break the reply.
+            try:
+                return await count_text_tokens(client, upstream_url, text, timeout=TOKENIZE_TIMEOUT_SECONDS)
+            except (httpx.HTTPError, ValueError, KeyError):
+                return None
+
         async def harness_left() -> None:
             # The body is read, so the server's next message is the harness leaving. An ASGI
             # server reports that as a message; it doesn't cancel this handler.
@@ -214,6 +221,8 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 lookups = Lookups(
                     retriever,
                     turn.out_of_view,
+                    # The reply's output cap and reasoning budget, which its rounds share.
+                    RoundLimits(config.thinking, prepared, count_tokens),
                     limit=config.managed.max_lookups_per_reply,
                     conversation_id=turn.conversation_id,
                     shown=retrieval.sources if retrieval is not None else (),
@@ -223,17 +232,16 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
 
         upstream_request = client.build_request("POST", f"{upstream_url}{api.path}", json=upstream_body)
         usage = UsageWatcher(profile.name, prepared)
+        # One watcher for the whole reply: the loop detector and the budget log span its rounds.
+        watcher = ThinkingWatcher(config.thinking, profile.name, prepared)
 
-        async def count_tokens(text: str) -> int | None:
-            # Only sizes a warning, so it may never break or hold up the reply.
-            try:
-                return await count_text_tokens(client, upstream_url, text, timeout=TOKENIZE_TIMEOUT_SECONDS)
-            except (httpx.HTTPError, ValueError, KeyError):
-                return None
+        def observe_whole(payload: dict[str, Any]) -> None:
+            if prepared.thinking_on:
+                watcher.observe_completion(payload)
 
-        async def generate_round(messages: list[dict[str, Any]]) -> httpx.Response:
-            """One more round of the reply, for the model's view with the lookup rounds so far."""
-            return await client.post(f"{upstream_url}{api.path}", json={**upstream_body, "messages": messages})
+        async def send_round(round_body: dict[str, Any]) -> httpx.Response:
+            """One more round of a whole reply."""
+            return await client.post(f"{upstream_url}{api.path}", json=round_body)
 
         if not body.get("stream"):
             try:
@@ -241,9 +249,13 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 payload = reply.json() if reply.status_code == 200 else {}
                 if lookups is not None and reply.status_code == 200:
                     try:
-                        payload = await lookups.run(payload, upstream_body["messages"], generate_round)
+                        payload = await lookups.run(payload, upstream_body, send_round, observe=observe_whole)
                     except RoundFailed as failed:
                         reply = failed.response
+                    # The cap counted the earlier rounds' thinking, which the harness doesn't see.
+                    usage.observe_reasoning(lookups.earlier_thinking)
+                elif reply.status_code == 200:
+                    observe_whole(payload)
                 addition = lookups.addition() if lookups is not None else None
                 if reply.status_code == 200 and turn is not None and turn.record_whole(payload, addition=addition):
                     after_recording(turn, upstream_url, upstream_body)
@@ -255,10 +267,8 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 return relay_engine_error(api, reply.status_code, reply.content)
             usage.observe_completion(payload)
             await usage.log(count_tokens)
-            if prepared.thinking_on:
-                ThinkingWatcher(config.thinking, profile.name, prepared).observe_completion(payload)
-            # A reply without lookups reaches the harness as the engine sent it, byte for byte.
-            content = reply.content if addition is None else json.dumps(payload).encode()
+            # A reply the lookups left as it was reaches the harness as the engine sent it, byte for byte.
+            content = reply.content if json.loads(reply.content) == payload else json.dumps(payload).encode()
             return Response(content, media_type="application/json", headers=reply_headers)
 
         try:
@@ -276,7 +286,6 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             return relay_engine_error(api, reply.status_code, content)
 
         decoder = SseDecoder()
-        watcher = ThinkingWatcher(config.thinking, profile.name, prepared)
 
         async def end_thinking(completion_id: str | None) -> None:
             # One control endpoint serves both APIs: it finds the generation by completion id.
@@ -315,28 +324,20 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             # Only once the reply is whole, and after the turn is recorded and the slot is free.
             await usage.log(count_tokens)
 
-        async def open_round(messages: list[dict[str, Any]]) -> httpx.Response:
-            """Stream one more round of the reply, for the model's view with its lookup rounds."""
-            round_request = client.build_request(
-                "POST", f"{upstream_url}{api.path}", json={**upstream_body, "messages": messages}
-            )
-            return await client.send(round_request, stream=True)
+        async def observe_round_event(event: dict[str, Any]) -> None:
+            """See one event from the engine, in any round of the reply: the slot names the
+            generation now running for requests waiting behind it, and the thinking governor
+            watches the reasoning across rounds, ending thinking in whichever round loops."""
+            hold.completion_id = event.get("id") or hold.completion_id
+            if prepared.thinking_on and watcher.observe(event):
+                await end_thinking(watcher.completion_id)
 
-        def observe_round() -> Callable[[dict[str, Any]], Awaitable[None]]:
-            """What sees one round's events from the engine: the slot names the generation now
-            running for requests waiting behind it, and the thinking governor watches it (each
-            round on its own, for now: #37)."""
-            round_watcher = ThinkingWatcher(config.thinking, profile.name, prepared)
-
-            async def observe(event: dict[str, Any]) -> None:
-                hold.completion_id = event.get("id") or hold.completion_id
-                if prepared.thinking_on and round_watcher.observe(event):
-                    await end_thinking(round_watcher.completion_id)
-
-            return observe
+        async def open_round(round_body: dict[str, Any]) -> httpx.Response:
+            """Stream one more round of a streamed reply."""
+            return await client.send(client.build_request("POST", f"{upstream_url}{api.path}", json=round_body), stream=True)
 
         async def relay_with_lookups(lookups: Lookups, turn: ManagedTurn) -> AsyncIterator[bytes]:
-            stream = LookupStream(lookups, reply, upstream_body["messages"], open_round, observe_round)
+            stream = LookupStream(lookups, reply, upstream_body, open_round, observe_round_event)
             try:
                 async for event in stream.events():
                     if isinstance(event, dict):

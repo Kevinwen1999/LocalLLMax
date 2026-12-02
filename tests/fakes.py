@@ -102,8 +102,9 @@ class FakeLlamaServer:
         self._replies.append(_Reply(connection_fails=True))
 
     def connection_fails(self, request: httpx.Request) -> bool:
-        """Whether the next request fails to connect (recording it), as fail_connection scripted."""
-        if not self._replies or not self._replies[0].connection_fails:
+        """Whether the next generation request fails to connect (recording it), as
+        fail_connection scripted."""
+        if not _generates(request) or not self._replies or not self._replies[0].connection_fails:
             return False
         self._replies.pop(0)
         self.requests.append(json.loads(request.content))
@@ -112,7 +113,7 @@ class FakeLlamaServer:
 
     def take_held_stream(self, request: httpx.Request) -> HeldStream | None:
         """The held stream scripted next, recording its request, if the next reply is one."""
-        if not self._replies or self._replies[0].held is None:
+        if not _generates(request) or not self._replies or self._replies[0].held is None:
             return None
         self.requests.append(json.loads(request.content))
         self.paths.append(request.url.path)
@@ -329,3 +330,8 @@ class _HeldStream(httpx.AsyncByteStream):
                 self._engine.holding.set()
                 await self._engine.release.wait()
         yield b"data: [DONE]\n\n"
+
+
+def _generates(request: httpx.Request) -> bool:
+    """A request for a generation, which takes the next scripted reply (not a tokenize call)."""
+    return request.url.path in ("/v1/chat/completions", "/v1/messages")
