@@ -109,8 +109,14 @@ class ManagedSettings:
     core_memory_max_facts: int = 25
     core_memory_target_facts: int = 20
     # The upstream (llama-server with --embeddings) that embeds every transcript message for
-    # v2 retrieval. Optional: without it, messages are full-text indexed but not embedded.
+    # retrieval. Optional: without it, messages are full-text indexed but not embedded, and
+    # retrieval searches by keywords only.
     embedding_upstream: str = "embeddings"
+    # Retrieval drops a hit whose embedding's cosine similarity to the query's is below this
+    # (a starting point for nomic-embed-text v1.5, to be tuned with the recall eval).
+    retrieval_relevance_floor: float = 0.5
+    # How long retrieval waits for its query's embedding before searching by keywords only.
+    query_embedding_timeout_seconds: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -239,6 +245,10 @@ def _parse_managed(
     managed = ManagedSettings(**raw)
     if managed.compaction_target_tokens >= managed.compaction_trigger_tokens:
         raise ValueError("managed.compaction_target_tokens must be below managed.compaction_trigger_tokens")
+    if not -1 <= managed.retrieval_relevance_floor <= 1:
+        raise ValueError("managed.retrieval_relevance_floor is a cosine similarity, from -1 to 1")
+    if managed.query_embedding_timeout_seconds <= 0:
+        raise ValueError("managed.query_embedding_timeout_seconds must be above 0")
     if any(p.kind == "managed" for p in profiles.values()) and managed.compaction_upstream not in upstreams:
         raise ValueError(
             f"managed profiles need the compaction upstream {managed.compaction_upstream!r}; "

@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
+import re
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -53,6 +55,10 @@ class FakeLlamaServer:
     untokenizable_text: str | None = None
     # nomic-embed-text v1.5 gives 768 dimensions.
     embedding_dimensions: int = 768
+    # Words standing for a meaning, by the axis that meaning points along: an input with any
+    # of them points along their axes, so texts sharing no words can still be close. An input
+    # with none of them points along an axis of its own (from its bytes), unrelated to the rest.
+    meanings: dict[str, int] = field(default_factory=dict)
     _in_flight: int = 0
     _replies: list[_Reply] = field(default_factory=list)
 
@@ -121,10 +127,17 @@ class FakeLlamaServer:
         self.embedded_inputs.extend(inputs)
         data = []
         for index, text in enumerate(inputs):
-            vector = [0.0] * self.embedding_dimensions
-            vector[sum(text.encode()) % self.embedding_dimensions] = 1.0
-            data.append({"object": "embedding", "index": index, "embedding": vector})
+            data.append({"object": "embedding", "index": index, "embedding": self._vector(text)})
         return JSONResponse({"object": "list", "data": data, "model": "nomic-embed-text-v1.5"})
+
+    def _vector(self, text: str) -> list[float]:
+        """A unit vector along the axes of the text's meanings, or along one of its own."""
+        axes = {self.meanings[word] for word in re.findall(r"\w+", text.lower()) if word in self.meanings}
+        axes = axes or {sum(text.encode()) % self.embedding_dimensions}
+        vector = [0.0] * self.embedding_dimensions
+        for axis in axes:
+            vector[axis] = 1.0 / math.sqrt(len(axes))
+        return vector
 
     async def _control(self, request: Request) -> Response:
         self.control_calls.append(await request.json())

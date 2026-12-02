@@ -20,26 +20,14 @@ import json
 import logging
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
 from localllmax.replies import first_choice
-from localllmax.store import Addition, BranchPoint, CompactedView, PrefixMatch, Store, TranscriptRow
+from localllmax.store import Addition, BranchPoint, CompactedView, Corpus, PrefixMatch, Store, TranscriptRow
 from localllmax.text import message_text
 
 log = logging.getLogger("localllmax.managed")
-
-
-@dataclass(frozen=True)
-class Corpus:
-    """What retrieval may bring back for a turn: the messages of `conversation_id` at positions
-    in `among`, which compaction has taken out of the model's view, except those in
-    `excluding` (a request pinned in view)."""
-
-    conversation_id: str
-    among: range
-    excluding: tuple[int, ...]
 
 
 class ConversationMismatch(ValueError):

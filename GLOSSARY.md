@@ -55,7 +55,7 @@ The keyword index over every transcript message, thinking included, kept in step
 _Avoid_: search index, FTS (except when naming SQLite's FTS5)
 
 **Embedding**:
-A vector standing for what one transcript message says (its text and tool calls, not its thinking), made by the embeddings upstream in the background after the reply. v2 retrieval will compare queries against it.
+A vector standing for what one transcript message says (its text and tool calls, not its thinking), made by the embeddings upstream in the background after the reply. Retrieval compares the question's own embedding against it.
 _Avoid_: vector (except for the sqlite-vec table that holds the second copy), encoding
 
 **Snapshot**:
@@ -71,6 +71,18 @@ _Avoid_: recall, RAG, memory search
 **Retrieved snippet**:
 One piece of out-of-view transcript that retrieval brought back, carried in a turn's user message. It stays with that message, unchanged, until compaction folds the message away.
 _Avoid_: chunk, context, hit (except for a search result before it is chosen)
+
+**Query**:
+The new user message retrieval searches with, by its words and by its meaning (its own embedding). The snippets it finds are stored with the query that found them.
+_Avoid_: question (except in prose for users), prompt
+
+**Ranking**:
+One way retrieval orders the out-of-view messages for a query: by words, through the full-text index, or by meaning, through the embeddings. Retrieval merges its two rankings into one, so a message near the top of either can be brought back.
+_Avoid_: vector search, semantic search, score
+
+**Relevance floor**:
+How similar in meaning a hit must be to the query for retrieval to keep it. A hit below it is dropped, however well its words matched; a message not yet embedded can't be judged, so it isn't.
+_Avoid_: threshold, cutoff, minimum score
 
 **Addition**:
 Something the proxy, not the harness or the model, put beside a message in the model's view: retrieved snippets, and hidden lookup calls and results. It is stored beside its message, never in the transcript, and sent unchanged on every later turn until compaction folds that message away.

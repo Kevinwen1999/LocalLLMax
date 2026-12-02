@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
 import struct
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -181,6 +182,26 @@ class StoredMessage(NamedTuple):
     message: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class Corpus:
+    """What retrieval may bring back for a turn: the messages of `conversation_id` at positions
+    in `among`, which compaction has taken out of the model's view, except those in
+    `excluding` (a request pinned in view)."""
+
+    conversation_id: str
+    among: range
+    excluding: tuple[int, ...]
+
+    def where(self, keys: str) -> tuple[str, tuple[Any, ...]]:
+        """An SQL condition, and its parameters, holding for the message_keys rows (named
+        `keys` in the query) of this corpus's messages."""
+        skip = ",".join("?" * len(self.excluding))
+        return (
+            f"{keys}.conversation_id = ? AND {keys}.seq >= ? AND {keys}.seq < ? AND {keys}.seq NOT IN ({skip})",
+            (self.conversation_id, self.among.start, self.among.stop, *self.excluding),
+        )
+
+
 class InvalidSearch(ValueError):
     """A full-text query that isn't valid FTS5 syntax."""
 
@@ -316,23 +337,48 @@ class Store:
             raise InvalidSearch(str(exc)) from exc
         return [MessageRef(*row) for row in rows]
 
-    def search_conversation(
-        self, conversation_id: str, fts_query: str, *, among: range, excluding: Collection[int], limit: int
-    ) -> list[StoredMessage]:
-        """The conversation's messages at positions in `among` (and not in `excluding`) that
-        match an FTS5 query, best match first."""
-        skip = ",".join("?" * len(excluding))
+    def search_corpus(self, corpus: Corpus, fts_query: str, *, limit: int) -> list[int]:
+        """The positions of the corpus's messages that match an FTS5 query, best match first."""
+        where, params = corpus.where("k")
         try:
             rows = self._db.execute(
-                "SELECT k.seq, t.message FROM transcript_fts f JOIN message_keys k ON k.id = f.rowid"
-                " JOIN transcript t ON t.conversation_id = k.conversation_id AND t.seq = k.seq"
-                " WHERE transcript_fts MATCH ? AND k.conversation_id = ? AND k.seq >= ? AND k.seq < ?"
-                f" AND k.seq NOT IN ({skip}) ORDER BY f.rank LIMIT ?",
-                (fts_query, conversation_id, among.start, among.stop, *excluding, limit),
+                "SELECT k.seq FROM transcript_fts f JOIN message_keys k ON k.id = f.rowid"
+                f" WHERE transcript_fts MATCH ? AND {where} ORDER BY f.rank LIMIT ?",
+                (fts_query, *params, limit),
             ).fetchall()
         except sqlite3.OperationalError as exc:
             raise InvalidSearch(str(exc)) from exc
-        return [StoredMessage(MessageRef(conversation_id, seq), json.loads(message)) for seq, message in rows]
+        return [seq for (seq,) in rows]
+
+    def similarities(self, corpus: Corpus, embedding: Sequence[float]) -> dict[int, float]:
+        """The cosine similarity to `embedding` of each of the corpus's messages that has an
+        embedding, by position: computed by sqlite-vec when it loaded, from the BLOBs otherwise."""
+        where, params = corpus.where("k")
+        if self.has_vector_table:
+            # CROSS JOIN keeps the keys first, so each embedding is looked up by its key rather
+            # than the whole vector table scanned.
+            rows = self._db.execute(
+                "SELECT k.seq, 1 - vec_distance_cosine(v.embedding, ?) FROM message_keys k"
+                f" CROSS JOIN transcript_vec v ON v.rowid = k.id WHERE {where}",
+                (_blob(embedding), *params),
+            )
+            return dict(rows)
+        rows = self._db.execute(
+            "SELECT k.seq, t.embedding FROM message_keys k"
+            " JOIN transcript t ON t.conversation_id = k.conversation_id AND t.seq = k.seq"
+            f" WHERE t.embedding IS NOT NULL AND {where}",
+            params,
+        )
+        return {seq: _cosine(embedding, struct.unpack(f"<{len(blob) // 4}f", blob)) for seq, blob in rows}
+
+    def messages_at(self, conversation_id: str, positions: Collection[int]) -> dict[int, dict[str, Any]]:
+        """The conversation's transcript messages at these positions, by position."""
+        rows = self._db.execute(
+            "SELECT seq, message FROM transcript WHERE conversation_id = ?"
+            f" AND seq IN ({','.join('?' * len(positions))})",
+            (conversation_id, *positions),
+        )
+        return {seq: json.loads(message) for seq, message in rows}
 
     def additions(self, conversation_id: str) -> dict[int, Addition]:
         """What the proxy added to the conversation's messages, by position."""
@@ -359,7 +405,7 @@ class Store:
             for ref, embedding in embeddings.items():
                 if len(embedding) != EMBEDDING_DIMENSIONS:
                     raise ValueError(f"an embedding has {EMBEDDING_DIMENSIONS} dimensions, not {len(embedding)}")
-                blob = struct.pack(f"<{len(embedding)}f", *embedding)
+                blob = _blob(embedding)
                 stored = self._db.execute(
                     "UPDATE transcript SET embedding = ? WHERE conversation_id = ? AND seq = ? AND embedding IS NULL",
                     (blob, *ref),
@@ -571,6 +617,16 @@ class Store:
 
 def _decode_core_memory(stored: str) -> tuple[str, ...]:
     return tuple(json.loads(stored))
+
+
+def _blob(vector: Sequence[float]) -> bytes:
+    """A vector as stored: float32, little-endian (sqlite-vec reads the same layout)."""
+    return struct.pack(f"<{len(vector)}f", *vector)
+
+
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    norms = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return sum(x * y for x, y in zip(a, b)) / norms if norms else 0.0
 
 
 def _load_sqlite_vec(db: sqlite3.Connection) -> bool:

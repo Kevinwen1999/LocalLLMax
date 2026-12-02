@@ -1,9 +1,10 @@
-"""Embedding transcript messages for v2 retrieval, in the background after each reply.
+"""Embedding transcript messages for retrieval, in the background after each reply, and
+retrieval's queries as they come.
 
 Every transcript message gets one embedding from the embeddings upstream (nomic-embed-text
 v1.5 on the RTX 3070), of what it says: its text and tool calls, not its thinking (the
 full-text index has that). The text is embedded as a document, with the model's
-`search_document: ` task prefix, so v2 retrieval only has to embed its queries (with
+`search_document: ` task prefix, so retrieval only has to embed its queries (with
 `search_query: `). A message longer than the model's context is embedded in chunks, and its
 embedding is their average (ADR 0005). Messages the upstream couldn't embed, because it was
 down or isn't configured or failed that one message, stay unembedded, and the next run (after
@@ -12,6 +13,7 @@ the next turn) tries them again.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from typing import Any
@@ -23,8 +25,9 @@ from localllmax.text import searchable_text
 
 log = logging.getLogger("localllmax.embedding")
 
-# nomic-embed-text v1.5's task prefix for stored text.
+# nomic-embed-text v1.5's task prefixes for stored text, and for what retrieval searches with.
 DOCUMENT_PREFIX = "search_document: "
+QUERY_PREFIX = "search_query: "
 # The most characters embedded as one input. nomic's WordPiece tokenizer never gives more
 # tokens than characters, so a chunk this long, with its prefix, always fits the embeddings
 # server's 2048-token context and ubatch (localllmax.toml sets both; llama-server's default
@@ -81,35 +84,57 @@ class Embedder:
             embeddings[stored.ref] = _weighted_average(own, [len(chunk) for chunk in chunks])
         self._store.set_embeddings(embeddings)
 
+    async def embed_query(self, query: str, *, timeout: float) -> list[float]:
+        """The query's vector, embedded as a search query: its first CHUNK_CHARS characters,
+        with the model's `search_query: ` prefix. Raises QueryNotEmbedded, saying why, if the
+        upstream isn't configured, is unavailable, fails it, or takes longer than `timeout` seconds."""
+        if self._url is None:
+            raise QueryNotEmbedded("no embeddings upstream is configured")
+        try:
+            # httpx's own timeout is per read or connect; this one bounds the whole request.
+            async with asyncio.timeout(timeout):
+                [vector] = await self._post([QUERY_PREFIX + query[:CHUNK_CHARS]], timeout=EMBEDDINGS_TIMEOUT_SECONDS)
+        except TimeoutError as exc:
+            raise QueryNotEmbedded(f"the embeddings upstream took longer than {timeout * 1000:.0f} ms") from exc
+        except (_Unavailable, _Refused) as exc:
+            raise QueryNotEmbedded(str(exc)) from exc
+        return vector
+
     async def _embed(self, chunks: list[str]) -> list[list[float]]:
         """One vector per chunk, embedded as a document."""
         vectors: list[list[float]] = []
         for start in range(0, len(chunks), CHUNKS_PER_REQUEST):
             inputs = [DOCUMENT_PREFIX + chunk for chunk in chunks[start : start + CHUNKS_PER_REQUEST]]
-            try:
-                reply = await self._client.post(
-                    f"{self._url}/v1/embeddings", json={"input": inputs}, timeout=EMBEDDINGS_TIMEOUT_SECONDS
-                )
-            except httpx.TransportError as exc:
-                raise _Unavailable(f"the embeddings upstream at {self._url} is unavailable: {exc!r}") from exc
-            if reply.status_code == 503:
-                raise _Unavailable(f"the embeddings upstream at {self._url} is still loading its model")
-            try:
-                reply.raise_for_status()
-                data: list[dict[str, Any]] = sorted(reply.json()["data"], key=lambda item: item["index"])
-                embedded = [[float(x) for x in item["embedding"]] for item in data]
-            except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-                raise _Refused(repr(exc)) from exc
-            if len(embedded) != len(inputs):
-                raise _Refused(f"{len(embedded)} vectors for {len(inputs)} inputs")
-            if any(len(vector) != EMBEDDING_DIMENSIONS for vector in embedded):
-                # A different model: every message would fail the same way.
-                raise _Unavailable(
-                    f"the embeddings upstream gives {sorted({len(v) for v in embedded})}-dimensional vectors, not"
-                    f" {EMBEDDING_DIMENSIONS} (nomic-embed-text v1.5)"
-                )
-            vectors += embedded
+            vectors += await self._post(inputs, timeout=EMBEDDINGS_TIMEOUT_SECONDS)
         return vectors
+
+    async def _post(self, inputs: list[str], *, timeout: float) -> list[list[float]]:
+        """One vector per input, from one request to the upstream."""
+        try:
+            reply = await self._client.post(f"{self._url}/v1/embeddings", json={"input": inputs}, timeout=timeout)
+        except httpx.TransportError as exc:
+            raise _Unavailable(f"the embeddings upstream at {self._url} is unavailable: {exc!r}") from exc
+        if reply.status_code == 503:
+            raise _Unavailable(f"the embeddings upstream at {self._url} is still loading its model")
+        try:
+            reply.raise_for_status()
+            data: list[dict[str, Any]] = sorted(reply.json()["data"], key=lambda item: item["index"])
+            embedded = [[float(x) for x in item["embedding"]] for item in data]
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            raise _Refused(repr(exc)) from exc
+        if len(embedded) != len(inputs):
+            raise _Refused(f"{len(embedded)} vectors for {len(inputs)} inputs")
+        if any(len(vector) != EMBEDDING_DIMENSIONS for vector in embedded):
+            # A different model: every message would fail the same way.
+            raise _Unavailable(
+                f"the embeddings upstream gives {sorted({len(v) for v in embedded})}-dimensional vectors, not"
+                f" {EMBEDDING_DIMENSIONS} (nomic-embed-text v1.5)"
+            )
+        return embedded
+
+
+class QueryNotEmbedded(Exception):
+    """A query couldn't be embedded in time; the message says why."""
 
 
 class _Unavailable(Exception):

@@ -80,3 +80,42 @@ def test_answer_room_settings_out_of_range_are_refused(tmp_path: Path, setting: 
 
     with pytest.raises(ValueError, match=named):
         load_config(config_file)
+
+
+def test_retrieval_s_relevance_floor_and_query_embedding_timeout_have_defaults(tmp_path: Path) -> None:
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(BASE_CONFIG + managed_profiles())
+
+    managed = load_config(config_file).managed
+
+    assert managed.retrieval_relevance_floor == 0.5
+    assert managed.query_embedding_timeout_seconds == 0.5
+
+
+def test_retrieval_s_relevance_floor_and_query_embedding_timeout_can_be_set(tmp_path: Path) -> None:
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(
+        BASE_CONFIG
+        + managed_profiles()
+        + "[managed]\nretrieval_relevance_floor = 0.35\nquery_embedding_timeout_seconds = 1.5\n"
+    )
+
+    managed = load_config(config_file).managed
+
+    assert managed.retrieval_relevance_floor == 0.35
+    assert managed.query_embedding_timeout_seconds == 1.5
+
+
+@pytest.mark.parametrize(
+    ("setting", "message"),
+    [
+        ("retrieval_relevance_floor = 1.5", "a cosine similarity, from -1 to 1"),
+        ("query_embedding_timeout_seconds = 0", "must be above 0"),
+    ],
+)
+def test_out_of_range_retrieval_settings_are_refused(tmp_path: Path, setting: str, message: str) -> None:
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(BASE_CONFIG + managed_profiles() + f"[managed]\n{setting}\n")
+
+    with pytest.raises(ValueError, match=message):
+        load_config(config_file)

@@ -168,15 +168,23 @@ snapshots up to that one.
 
 Once a conversation has been compacted, **retrieval** brings the turns that left the view back
 when they're needed. Each new user message is searched for in the part of the transcript that
-is out of view. The best few matches, each cut to 1,200 characters, are added after the user's
+is out of view, two ways: by its words in the full-text index, and by its meaning, comparing
+its embedding (made on the embeddings upstream as a `search_query: `) with the messages'
+embeddings. The two rankings are merged by reciprocal rank fusion. A match whose embedding's
+cosine similarity to the question's is below `[managed] retrieval_relevance_floor` (0.5 by
+default) is dropped, so a question about nothing earlier adds nothing; a message not yet
+embedded can still be found by its words. If the question's embedding takes longer than
+`[managed] query_embedding_timeout_seconds` (0.5 by default), or the embeddings upstream is
+down or not configured, the search is by words alone and the turn goes ahead. The best few
+matches, each cut to 1,200 characters, are added after the user's
 text in one `<from_earlier_in_this_conversation>` block. Only the model sees the block: the
 harness's messages and the transcript are unchanged. The block is stored beside its message,
 and every later prompt carries it, byte for byte, so the cache still holds, even after a
 restart. Nothing is added before the first compaction, or to the tool-result steps of an agent
-turn. Each retrieval logs one line with its query, hits, tokens added and time spent. Retrieval
-is on for managed profiles; set `retrieval = false` on a profile to turn it off. For now it
-is keyword search only. Matching by meaning, a relevance floor and better-shaped snippets come
-later in v2.
+turn. Each retrieval logs one line with its query, the hits of each ranking (by words, by
+meaning, or why there was none by meaning), how many snippets each ranking found, tokens
+added and time spent. Retrieval is on for managed profiles; set
+`retrieval = false` on a profile to turn it off.
 
 Every transcript message is stored ready for retrieval. Each message goes into a
 **full-text index** (SQLite FTS5, thinking included) as it is recorded. In the background after the reply, the embeddings

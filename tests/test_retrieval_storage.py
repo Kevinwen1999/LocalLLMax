@@ -1,4 +1,4 @@
-"""Storage prep for v2 retrieval: every transcript message is full-text indexed and embedded."""
+"""Storage for retrieval: every transcript message is full-text indexed and embedded."""
 
 from __future__ import annotations
 
