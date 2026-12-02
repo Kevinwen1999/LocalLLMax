@@ -118,10 +118,30 @@ curl -X PUT http://127.0.0.1:4000/admin/global-memory -H "Content-Type: applicat
 curl http://127.0.0.1:4000/admin/conversations                      # conversations, with each branch's parent
 curl http://127.0.0.1:4000/admin/conversations/<id>                 # one conversation, with its summary and core memory
 curl http://127.0.0.1:4000/admin/conversations/<id>/snapshots       # its summary and core memory after each compaction
-curl http://127.0.0.1:4000/admin/conversations/<id>/transcript      # its transcript
+curl http://127.0.0.1:4000/admin/conversations/<id>/transcript      # its transcript, and what retrieval added to it
 curl -X DELETE http://127.0.0.1:4000/admin/conversations/<id>       # delete it and everything stored for it
 curl "http://127.0.0.1:4000/admin/search?q=sqlite"                 # transcript messages matching a full-text query
 curl -X POST http://127.0.0.1:4000/admin/background/wait            # wait until compaction and embedding have finished
+```
+
+The transcript view's `messages` are the word-for-word transcript. Beside them, `additions`
+lists what the proxy added to messages in the model's view, so you can see why the model knew
+(or didn't know) something; messages without additions have none. Each entry has the
+message's position `seq`, its `kind` (`retrieved_snippets`), the `query` that found it, the
+`text` as the model saw it after the message, and its `snippets`. Each snippet has its
+`text` (the labelled passage), its `source` (`conversation_id` and `seq`: for a new branch's
+first turn, the parent conversation), and its `scores`: `fused` (reciprocal rank fusion),
+`rank_by_words` and `bm25`, `rank_by_meaning` and `similarity` (cosine), each `null` where
+that ranking didn't have it. Snippets stored before scores were recorded show an empty list.
+
+```json
+{"conversation_id": "c-…", "messages": [...], "additions": [
+  {"seq": 9, "kind": "retrieved_snippets", "query": "Remind me which port the relay listens on?",
+   "text": "<from_earlier_in_this_conversation>…</from_earlier_in_this_conversation>",
+   "snippets": [{"text": "<passage role=\"assistant\" turns_ago=\"4\">…</passage>",
+                 "source": {"conversation_id": "c-…", "seq": 2},
+                 "scores": {"fused": 0.0328, "rank_by_words": 1, "bm25": 2.31,
+                            "rank_by_meaning": 1, "similarity": 0.82}}]}]}
 ```
 
 Deleting a conversation removes its transcript, snapshots, retrieved snippets, full-text index
