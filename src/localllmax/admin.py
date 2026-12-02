@@ -100,14 +100,7 @@ def admin_routes(store: Store, jobs: BackgroundJobs) -> list[Route]:
         # Beside the transcript, never in it: what the proxy added to its messages in the
         # model's view, so an operator can see why the model knew what it knew.
         additions = [
-            {
-                "seq": seq,
-                "kind": "retrieved_snippets",
-                "query": addition.query,
-                "text": addition.text,
-                "snippets": [snippet.as_json() for snippet in addition.snippets],
-            }
-            for seq, addition in sorted(store.additions(conversation_id).items())
+            {"seq": seq, **addition.as_json()} for seq, addition in sorted(store.additions(conversation_id).items())
         ]
         return JSONResponse({"conversation_id": conversation_id, "messages": messages, "additions": additions})
 

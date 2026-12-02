@@ -130,9 +130,11 @@ lists what the proxy added to messages in the model's view, so you can see why t
 message's position `seq`, its `kind` (`retrieved_snippets`), the `query` that found it, the
 `text` as the model saw it after the message, and its `snippets`. Each snippet has its
 `text` (the labelled passage), its `source` (`conversation_id` and `seq`: for a new branch's
-first turn, the parent conversation), and its `scores`: `fused` (reciprocal rank fusion),
-`rank_by_words` and `bm25`, `rank_by_meaning` and `similarity` (cosine), each `null` where
-that ranking didn't have it. Snippets stored before scores were recorded show an empty list.
+first turn, the parent conversation), and its `scores` for the whole source message, even when
+the snippet is its thinking: `fused` (reciprocal rank fusion), `rank_by_words` and `bm25`, and
+`rank_by_meaning`, each `null` where that ranking didn't have the message, and `similarity`
+(cosine, to the query), whenever both had an embedding, so it can show for a message outside
+the ten best by meaning. Snippets stored before scores were recorded show an empty list.
 
 ```json
 {"conversation_id": "c-…", "messages": [...], "additions": [

@@ -116,11 +116,11 @@ _ADDED_COLUMNS = {
 }
 
 
-class HitScores(NamedTuple):
-    """How retrieval scored one hit: its reciprocal rank fusion score, its rank (from 1) and
-    BM25 score in the ranking by words, and its rank and cosine similarity in the ranking by
-    meaning. None where that ranking didn't have it (its similarity is shown whenever the
-    message and query both had an embedding)."""
+class SnippetScores(NamedTuple):
+    """How retrieval scored the message a snippet came from (the whole message, even when the
+    snippet is its thinking): its reciprocal rank fusion score, its rank (from 1) and BM25 score
+    in the ranking by words, and its rank in the ranking by meaning, None where that ranking
+    didn't have it; and its cosine similarity to the query, whenever both had an embedding."""
 
     fused: float
     rank_by_words: int | None
@@ -129,33 +129,46 @@ class HitScores(NamedTuple):
     similarity: float | None
 
 
-class ShownSnippet(NamedTuple):
+class RetrievedSnippet(NamedTuple):
     """One retrieved snippet in an addition: the message it came from, the passage as the model
     saw it, and how retrieval scored that message."""
 
     source: MessageRef
     text: str
-    scores: HitScores
+    scores: SnippetScores
 
     def as_json(self) -> dict[str, Any]:
         """As stored, and as the admin API shows it."""
         return {"source": self.source._asdict(), "text": self.text, "scores": self.scores._asdict()}
 
     @classmethod
-    def from_json(cls, data: dict[str, Any]) -> ShownSnippet:
-        return cls(MessageRef(**data["source"]), data["text"], HitScores(**data["scores"]))
+    def from_json(cls, data: dict[str, Any]) -> RetrievedSnippet:
+        return cls(MessageRef(**data["source"]), data["text"], SnippetScores(**data["scores"]))
 
 
 class Addition(NamedTuple):
     """What the proxy added to a message in the model's view: `text` goes after the message's
     own text; `query` is what found it; `sources` are the positions of the messages it brought
-    back (in the conversation searched), and `snippets` each snippet with its source and scores
-    (empty for additions stored before snippets were recorded one by one)."""
+    back (in the conversation searched), and `snippets` each snippet with its source and scores.
+    The sources repeat the snippets' positions, but additions stored before snippets were
+    recorded one by one have only the sources, which retrieval still needs."""
 
     text: str
     query: str
     sources: tuple[int, ...] = ()
-    snippets: tuple[ShownSnippet, ...] = ()
+    snippets: tuple[RetrievedSnippet, ...] = ()
+
+    @property
+    def kind(self) -> str:
+        # Every addition is retrieved snippets for now; hidden lookups will store a kind of their own.
+        return "retrieved_snippets"
+
+    def snippets_json(self) -> list[dict[str, Any]]:
+        return [snippet.as_json() for snippet in self.snippets]
+
+    def as_json(self) -> dict[str, Any]:
+        """As the admin API shows it."""
+        return {"kind": self.kind, "query": self.query, "text": self.text, "snippets": self.snippets_json()}
 
 
 class TranscriptRow(NamedTuple):
@@ -594,7 +607,7 @@ class Store:
                         row.addition.text,
                         row.addition.query,
                         json.dumps(row.addition.sources),
-                        json.dumps([snippet.as_json() for snippet in row.addition.snippets], ensure_ascii=False),
+                        json.dumps(row.addition.snippets_json(), ensure_ascii=False),
                     )
                     for i, row in enumerate(rows)
                     if row.addition is not None
@@ -684,8 +697,8 @@ def _decode_core_memory(stored: str) -> tuple[str, ...]:
     return tuple(json.loads(stored))
 
 
-def _decode_snippets(stored: str) -> tuple[ShownSnippet, ...]:
-    return tuple(ShownSnippet.from_json(snippet) for snippet in json.loads(stored))
+def _decode_snippets(stored: str) -> tuple[RetrievedSnippet, ...]:
+    return tuple(RetrievedSnippet.from_json(snippet) for snippet in json.loads(stored))
 
 
 def _blob(vector: Sequence[float]) -> bytes:

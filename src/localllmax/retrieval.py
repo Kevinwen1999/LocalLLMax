@@ -32,7 +32,7 @@ from typing import Any, NamedTuple
 from localllmax.config import ManagedSettings
 from localllmax.embedding import Embedder, QueryNotEmbedded
 from localllmax.managed import ManagedTurn, RetrievalRequest
-from localllmax.store import Addition, Corpus, HitScores, MessageRef, ShownSnippet, Store
+from localllmax.store import Addition, Corpus, MessageRef, RetrievedSnippet, SnippetScores, Store
 from localllmax.text import estimated_tokens, searchable_text
 
 log = logging.getLogger("localllmax.retrieval")
@@ -88,7 +88,7 @@ class Retrieval:
             self.query.text,
             tuple(snippet.seq for snippet in self.snippets),
             tuple(
-                ShownSnippet(MessageRef(self.corpus.conversation_id, snippet.seq), snippet.passage(), snippet.scores)
+                RetrievedSnippet(MessageRef(self.corpus.conversation_id, snippet.seq), snippet.passage(), snippet.scores)
                 for snippet in self.snippets
             ),
         )
@@ -104,7 +104,7 @@ class Snippet(NamedTuple):
     turns_ago: int
     thinking: bool
     text: str
-    scores: HitScores
+    scores: SnippetScores
 
     def passage(self) -> str:
         """The snippet as the model sees it, labelled."""
@@ -156,9 +156,9 @@ class Retriever:
         similarity = self._store.similarities(corpus, query.embedding) if query.embedding is not None else {}
         words = query_words(query.text)
         keywords = " OR ".join(f'"{word}"' for word in words)
-        bm25 = self._store.search_corpus(corpus, keywords, limit=RANKED_HITS) if keywords else {}
+        bm25_by_position = self._store.search_corpus(corpus, keywords, limit=RANKED_HITS) if keywords else {}
         # A message without an embedding can't be judged against the floor, so it keeps its place.
-        by_words = [seq for seq in bm25 if similarity.get(seq, floor) >= floor]
+        by_words = [seq for seq in bm25_by_position if similarity.get(seq, floor) >= floor]
         by_meaning = sorted((seq for seq, s in similarity.items() if s >= floor), key=similarity.__getitem__, reverse=True)
         by_meaning = by_meaning[:RANKED_HITS]
         fused = fuse([by_words, by_meaning])
@@ -167,8 +167,8 @@ class Retriever:
         chosen: list[Snippet] = []
         room = self._settings.retrieval_allowance_tokens
         for seq, fused_score in fused.items():
-            scores = HitScores(
-                fused_score, _rank(by_words, seq), bm25.get(seq), _rank(by_meaning, seq), similarity.get(seq)
+            scores = SnippetScores(
+                fused_score, _rank(by_words, seq), bm25_by_position.get(seq), _rank(by_meaning, seq), similarity.get(seq)
             )
             snippet = _snippet(
                 seq, messages[seq], set(words), request.turns_ago(seq), self._settings.snippet_clip_chars, scores
@@ -221,7 +221,7 @@ def _words(text: str) -> list[str]:
 
 
 def _snippet(
-    seq: int, message: dict[str, Any], words: set[str], turns_ago: int, window: int, scores: HitScores
+    seq: int, message: dict[str, Any], words: set[str], turns_ago: int, window: int, scores: SnippetScores
 ) -> Snippet | None:
     """The snippet for a hit: what the message said, or its thinking when only that matched
     the query's words, clipped to `window` characters; None if there is nothing to show."""
