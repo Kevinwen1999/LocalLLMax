@@ -26,11 +26,10 @@ upstream = "main"
 upstream_model = "qwen3.8-27b"
 """
 
-# BASE_CONFIG plus the managed profiles (thinking at the default level, and thinking off) and
-# the worker upstream that writes their summaries.
-MANAGED_CONFIG = (
-    BASE_CONFIG
-    + """
+def managed_profiles(settings: str = "") -> str:
+    """The managed profiles (thinking at the default level, and thinking off), each with these
+    extra settings, and the worker upstream that writes their summaries."""
+    return f"""
 [upstream.worker]
 url = "http://worker.fake"
 
@@ -38,24 +37,34 @@ url = "http://worker.fake"
 kind = "managed"
 upstream = "main"
 upstream_model = "qwen3.8-27b"
+{settings}
 
 [profiles."qwen3.8-fast"]
 kind = "managed"
 upstream = "main"
 upstream_model = "qwen3.8-27b"
 default_thinking_level = "off"
+{settings}
 """
-)
 
-# MANAGED_CONFIG with compaction sized for the fake engine's word count (tests/compacting.py):
-# the system prompt line is 6 tokens, each turn 32 (a 10-word question, then a 10-word answer
-# with 10 words of thinking). Four turns pass the trigger; dropping the oldest two brings the
-# prompt under the target.
-COMPACTING_CONFIG = MANAGED_CONFIG + """
+
+MANAGED_CONFIG = BASE_CONFIG + managed_profiles()
+
+# Compaction sized for the fake engine's word count (tests/compacting.py): the system prompt
+# line is 6 tokens, each turn 32 (a 10-word question, then a 10-word answer with 10 words of
+# thinking). Four turns pass the trigger; dropping the oldest two brings the prompt under the
+# target. Kept last, so a test can add more [managed] settings after it.
+COMPACTION_SIZES = """
 [managed]
 compaction_trigger_tokens = 120
 compaction_target_tokens = 80
 """
+
+# Compaction on its own, as v1 had it: retrieval would add snippets to the prompts these tests size.
+COMPACTING_CONFIG = BASE_CONFIG + managed_profiles("retrieval = false") + COMPACTION_SIZES
+
+# Compaction with retrieval, the managed profiles' default.
+RETRIEVAL_CONFIG = MANAGED_CONFIG + COMPACTION_SIZES
 
 
 # The embeddings upstream that embeds transcript messages, to add to a managed config.

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from localllmax.config import load_config
-from tests.conftest import BASE_CONFIG
+from tests.conftest import BASE_CONFIG, managed_profiles
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.20", "::"])
@@ -23,6 +23,26 @@ def test_config_saved_with_a_utf8_byte_order_mark_loads(tmp_path: Path) -> None:
     config_file.write_bytes(b"\xef\xbb\xbf" + BASE_CONFIG.encode())
 
     assert "qwen3.8-passthrough" in load_config(config_file).profiles
+
+
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_retrieval_on_a_passthrough_profile_is_refused(tmp_path: Path, value: str) -> None:
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(BASE_CONFIG + f"retrieval = {value}\n")
+
+    with pytest.raises(ValueError, match="'qwen3.8-passthrough' sets `retrieval`, which only managed profiles have"):
+        load_config(config_file)
+
+
+def test_managed_profiles_have_retrieval_unless_it_is_switched_off(tmp_path: Path) -> None:
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(BASE_CONFIG + managed_profiles().replace('default_thinking_level = "off"', "retrieval = false"))
+
+    profiles = load_config(config_file).profiles
+
+    assert profiles["qwen3.8-managed"].retrieval
+    assert not profiles["qwen3.8-fast"].retrieval
+    assert not profiles["qwen3.8-passthrough"].retrieval
 
 
 def test_profile_of_an_unknown_kind_is_refused(tmp_path: Path) -> None:

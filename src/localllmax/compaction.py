@@ -151,9 +151,13 @@ class Compactor:
         if info is None or stored is None or self._worker_url is None:
             return
         global_memory = self._store.global_memory()
+        # What the proxy added to messages counts toward the prompt too (ADR 0006).
+        additions = self._store.additions(conversation_id)
 
         async def size(through: int) -> int:
-            view = model_view(stored, global_memory=global_memory, view=CompactedView(info.summary, through))
+            view = model_view(
+                stored, global_memory=global_memory, view=CompactedView(info.summary, through), additions=additions
+            )
             return await count_prompt_tokens(self._client, engine_url, {**rendering, "messages": view})
 
         current = info.view

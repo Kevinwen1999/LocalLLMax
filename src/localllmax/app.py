@@ -24,6 +24,7 @@ from localllmax.config import Config, Upstream
 from localllmax.embedding import Embedder
 from localllmax.governor import InvalidRequest, ThinkingWatcher
 from localllmax.managed import ConversationMismatch, ManagedTurn, plan_turn
+from localllmax.retrieval import Retrieval, log_retrieval, retrieve
 from localllmax.slot import GenerationSlot
 from localllmax.sse import SseDecoder
 from localllmax.store import Store
@@ -102,6 +103,14 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             }
         )
 
+    def early_retrieval(messages: list[dict[str, Any]], conversation_id: str | None) -> Retrieval | None:
+        """Retrieval for the turn these messages would make now, if it gets any."""
+        try:
+            turn = plan_turn(store, messages, conversation_id)
+        except ConversationMismatch:
+            return None  # answered once the turn is planned in the slot
+        return retrieve(store, turn.corpus, turn.query) if turn.corpus is not None else None
+
     def schedule_embedding() -> None:
         jobs.schedule("embed", embedder.embed_unembedded)
 
@@ -156,6 +165,11 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         except InvalidRequest as exc:
             return api.error(400, "invalid_value", str(exc), param=exc.param)
 
+        # Searched before queueing for the slot, so a request waiting there doesn't search on
+        # the slot's time. The turn is planned again in the slot; if anything was recorded or
+        # compacted meanwhile, it searches again there.
+        searched_early = early_retrieval(body["messages"], conversation_id) if managed and profile.retrieval else None
+
         upstream_url = profile.upstream.url
         hold = generation_slot.hold(profile.name)
 
@@ -178,6 +192,16 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             except ConversationMismatch as exc:
                 hold.release()
                 return api.error(409, "conversation_mismatch", str(exc), param="messages")
+            if profile.retrieval and turn.corpus is not None:
+                retrieval = searched_early if searched_early is not None and searched_early.answers(turn) else None
+                try:
+                    retrieval = retrieval or retrieve(store, turn.corpus, turn.query)
+                except BaseException:
+                    hold.release()  # an error here must not keep the slot from everyone else
+                    raise
+                log_retrieval(turn.conversation_id, retrieval)
+                if retrieval.addition is not None:
+                    turn.add(retrieval.addition)
             upstream_body = {**prepared.body, "messages": turn.prompt}
             # So a harness that sent no header can name the conversation from now on.
             reply_headers[CONVERSATION_HEADER] = turn.conversation_id

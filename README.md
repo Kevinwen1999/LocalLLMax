@@ -124,7 +124,8 @@ curl "http://127.0.0.1:4000/admin/search?q=sqlite"                 # transcript 
 curl -X POST http://127.0.0.1:4000/admin/background/wait            # wait until compaction and embedding have finished
 ```
 
-Deleting a conversation removes its transcript, snapshots, full-text index rows and embeddings.
+Deleting a conversation removes its transcript, snapshots, retrieved snippets, full-text index
+rows and embeddings.
 A conversation with branches is refused (409, naming them), since they share its history: delete
 the branches first. The delete waits for compaction and embedding in progress to finish, so
 none of it lands later in a new conversation given the same id. A reply generating meanwhile
@@ -165,9 +166,20 @@ branch point, so it never inherits facts or summary from turns it doesn't share,
 compacts forward from there on its own. Its snapshots list starts with copies of the parent's
 snapshots up to that one.
 
-Every transcript message is also stored ready for retrieval, which arrives in v2 (nothing
-reads it into a prompt yet). Each message goes into a **full-text index** (SQLite FTS5,
-thinking included) as it is recorded. In the background after the reply, the embeddings
+Once a conversation has been compacted, **retrieval** brings the turns that left the view back
+when they're needed. Each new user message is searched for in the part of the transcript that
+is out of view. The best few matches, each cut to 1,200 characters, are added after the user's
+text in one `<from_earlier_in_this_conversation>` block. Only the model sees the block: the
+harness's messages and the transcript are unchanged. The block is stored beside its message,
+and every later prompt carries it, byte for byte, so the cache still holds, even after a
+restart. Nothing is added before the first compaction, or to the tool-result steps of an agent
+turn. Each retrieval logs one line with its query, hits, tokens added and time spent. Retrieval
+is on for managed profiles; set `retrieval = false` on a profile to turn it off. For now it
+is keyword search only. Matching by meaning, a relevance floor and better-shaped snippets come
+later in v2.
+
+Every transcript message is stored ready for retrieval. Each message goes into a
+**full-text index** (SQLite FTS5, thinking included) as it is recorded. In the background after the reply, the embeddings
 upstream (`[managed] embedding_upstream`, `embeddings` by default) gives each message an
 **embedding**. It is stored twice: as a plain BLOB beside the message, and in a
 [sqlite-vec](https://github.com/asg017/sqlite-vec) table. If sqlite-vec can't be loaded, the

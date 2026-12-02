@@ -7,9 +7,10 @@ some message and then differs (an edited or regenerated message) starts a branch
 
 The prompt is then built from the transcript, in the append-only layout of ADR 0002: the
 system prompt, then the global memory, the conversation's core memory and its summary, then
-every turn still in view with its thinking exactly as generated, then the new messages.
-Compaction (see compaction.py) is the only thing that changes the core memory and summary or
-moves where the turns in view start.
+every turn still in view with its thinking exactly as generated, then the new messages. A
+message the proxy added to (retrieved snippets, see retrieval.py) carries its addition on every
+prompt, as it was first sent (ADR 0006). Compaction (see compaction.py) is the only thing that
+changes the core memory and summary or moves where the turns in view start.
 """
 
 from __future__ import annotations
@@ -18,12 +19,27 @@ import hashlib
 import json
 import logging
 import uuid
-from typing import Any
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, NamedTuple
 
 from localllmax.replies import first_choice
-from localllmax.store import BranchPoint, CompactedView, PrefixMatch, Store, TranscriptRow
+from localllmax.store import Addition, BranchPoint, CompactedView, PrefixMatch, Store, TranscriptRow
+from localllmax.text import message_text
 
 log = logging.getLogger("localllmax.managed")
+
+
+@dataclass(frozen=True)
+class Corpus:
+    """What retrieval may bring back for a turn: the messages of `conversation_id` at positions
+    in `among`, which compaction has taken out of the model's view, except those in
+    `excluding` (a request pinned in view)."""
+
+    conversation_id: str
+    among: range
+    excluding: tuple[int, ...]
 
 
 class ConversationMismatch(ValueError):
@@ -62,6 +78,16 @@ class ManagedTurn:
         # parent); None for a new conversation.
         self._extends = extends
         self._streamed = StreamedMessage()
+        # Set when the turn ends in a new user message and compaction has taken messages out
+        # of view: what retrieval may search, and that message's text, the query.
+        self.corpus: Corpus | None = None
+        self.query = ""
+
+    def add(self, addition: Addition) -> None:
+        """Add this after the new user message's text, in the model's view of this turn and,
+        once the turn is recorded, of every later one."""
+        self._new[-1] = self._new[-1]._replace(addition=addition)
+        self.prompt[-1] = with_addition(self.prompt[-1], addition.text)
 
     def observe(self, event: dict[str, Any]) -> None:
         """Take one streamed event of the reply."""
@@ -152,11 +178,22 @@ def _turn(
 ) -> ManagedTurn:
     new = [TranscriptRow(m, h) for m, h in zip(messages[len(stored):], hashes[len(stored):])]
     # The stored copies, not the harness's: they keep each reply's thinking word for word.
-    prompt = model_view([*stored, *(m for m, _ in new)], global_memory=store.global_memory(), view=view)
+    with_new = [*stored, *(row.message for row in new)]
+    additions = store.additions(conversation_id) if stored else {}
+    prompt = model_view(with_new, global_memory=store.global_memory(), view=view, additions=additions)
     extends = branch_of.parent_id if branch_of else (conversation_id if stored else None)
-    return ManagedTurn(
+    turn = ManagedTurn(
         store, conversation_id, prompt, new, hashes[-1] if hashes else "", branch_of=branch_of, extends=extends
     )
+    # Retrieval answers a new user message, from the messages compaction has taken out of view.
+    # A new branch searches its parent, whose messages it is about to copy.
+    layout = _layout(with_new, view)
+    if new and new[-1].message.get("role") == "user" and layout.start > layout.head:
+        searched = branch_of.parent_id if branch_of else conversation_id
+        pinned = () if layout.pinned is None else (layout.pinned,)
+        turn.corpus = Corpus(searched, range(layout.head, layout.start), pinned)
+        turn.query = message_text(new[-1].message.get("content"))
+    return turn
 
 
 def _longest(matches: list[PrefixMatch]) -> PrefixMatch | None:
@@ -196,23 +233,24 @@ SUMMARY_HEADER = "## Earlier in this conversation"
 
 
 def model_view(
-    stored: list[dict[str, Any]], *, global_memory: str, view: CompactedView = CompactedView()
+    stored: list[dict[str, Any]],
+    *,
+    global_memory: str,
+    view: CompactedView = CompactedView(),
+    additions: Mapping[int, Addition] = MappingProxyType({}),
 ) -> list[dict[str, Any]]:
     """What the model sees of a stored conversation: its system prompt, then the global memory,
     the core memory and the summary, then the messages from `view.through` on (the ones before
-    it are in the summary). Everything up to the turns changes only when the global memory is
-    edited or the conversation is compacted.
+    it are in the summary), each with what the proxy added to it (`additions`, by position).
+    Everything up to the turns changes only when the global memory is edited or the
+    conversation is compacted.
 
     Compaction can cut inside a long agent turn (one user request, many tool steps). The
     request that opened that turn then stays in view, pinned before the steps that remain:
     the model still needs it, and the chat template needs a user message to anchor them."""
-    head = system_prompt_length(stored)
-    start = max(head, view.through)
-    pinned: list[dict[str, Any]] = []
-    if start < len(stored) and stored[start].get("role") != "user":
-        opened = [i for i in range(head, start) if stored[i].get("role") == "user"]
-        pinned = [stored[opened[-1]]] if opened else []
-    in_view = [*stored[:head], *pinned, *stored[start:]]
+    head, start, pinned = _layout(stored, view)
+    positions = [*range(head), *([] if pinned is None else [pinned]), *range(start, len(stored))]
+    in_view = [with_addition(stored[i], additions[i].text) if i in additions else stored[i] for i in positions]
     core_memory = "\n".join(f"- {fact}" for fact in view.core_memory)
     blocks = [
         f"{header}\n\n{text.strip()}"
@@ -224,6 +262,34 @@ def model_view(
         if text.strip()
     ]
     return _with_system_blocks(in_view, "\n\n".join(blocks))
+
+
+class ViewLayout(NamedTuple):
+    """Where the model's view of a conversation's messages splits."""
+
+    # How many messages at the start are the system prompt.
+    head: int
+    # Where the turns in view start; the messages from `head` up to here are out of view...
+    start: int
+    # ...except the request pinned in view (see model_view), if any.
+    pinned: int | None
+
+
+def _layout(stored: list[dict[str, Any]], view: CompactedView) -> ViewLayout:
+    head = system_prompt_length(stored)
+    start = max(head, view.through)
+    pinned = None
+    if start < len(stored) and stored[start].get("role") != "user":
+        pinned = next((i for i in range(start - 1, head - 1, -1) if stored[i].get("role") == "user"), None)
+    return ViewLayout(head, start, pinned)
+
+
+def with_addition(message: dict[str, Any], text: str) -> dict[str, Any]:
+    """The message as the model sees it with what the proxy added after its own text."""
+    content = message.get("content")
+    if isinstance(content, list):
+        return {**message, "content": [*content, {"type": "text", "text": f"\n\n{text}"}]}
+    return {**message, "content": f"{content or ''}\n\n{text}"}
 
 
 def system_prompt_length(messages: list[dict[str, Any]]) -> int:

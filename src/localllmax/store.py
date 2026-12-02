@@ -1,6 +1,6 @@
 """The SQLite store: managed conversations' transcripts, branches, summaries, core memory and
-snapshots, the global memory, and each transcript message's full-text index row and embedding
-(for v2 retrieval)."""
+snapshots, the global memory, each transcript message's full-text index row and embedding
+(for retrieval), and what the proxy added to messages in the model's view."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 import logging
 import sqlite3
 import struct
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -69,8 +70,19 @@ CREATE TABLE IF NOT EXISTS message_keys (
     UNIQUE (conversation_id, seq),
     FOREIGN KEY (conversation_id, seq) REFERENCES transcript (conversation_id, seq)
 );
--- The full-text index over every transcript message, for v2 retrieval.
+-- The full-text index over every transcript message, for retrieval.
 CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5(content, thinking);
+-- What the proxy added to a transcript message in the model's view (ADR 0006): the retrieved
+-- snippets after a user message's text, exactly as the model saw them, and the query that
+-- found them. Kept beside the message, so the transcript stays what was said.
+CREATE TABLE IF NOT EXISTS additions (
+    conversation_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    query TEXT NOT NULL,
+    PRIMARY KEY (conversation_id, seq),
+    FOREIGN KEY (conversation_id, seq) REFERENCES transcript (conversation_id, seq)
+);
 """
 
 # nomic-embed-text v1.5, the embeddings upstream's model, gives vectors of this size.
@@ -98,10 +110,19 @@ _ADDED_COLUMNS = {
 }
 
 
+class Addition(NamedTuple):
+    """What the proxy added to a message in the model's view: `text` goes after the message's
+    own text; `query` is what found it."""
+
+    text: str
+    query: str
+
+
 class TranscriptRow(NamedTuple):
     message: dict[str, Any]
     # Fingerprints the transcript up to and including this message.
     prefix_hash: str
+    addition: Addition | None = None
 
 
 @dataclass(frozen=True)
@@ -295,6 +316,31 @@ class Store:
             raise InvalidSearch(str(exc)) from exc
         return [MessageRef(*row) for row in rows]
 
+    def search_conversation(
+        self, conversation_id: str, fts_query: str, *, among: range, excluding: Collection[int], limit: int
+    ) -> list[StoredMessage]:
+        """The conversation's messages at positions in `among` (and not in `excluding`) that
+        match an FTS5 query, best match first."""
+        skip = ",".join("?" * len(excluding))
+        try:
+            rows = self._db.execute(
+                "SELECT k.seq, t.message FROM transcript_fts f JOIN message_keys k ON k.id = f.rowid"
+                " JOIN transcript t ON t.conversation_id = k.conversation_id AND t.seq = k.seq"
+                " WHERE transcript_fts MATCH ? AND k.conversation_id = ? AND k.seq >= ? AND k.seq < ?"
+                f" AND k.seq NOT IN ({skip}) ORDER BY f.rank LIMIT ?",
+                (fts_query, conversation_id, among.start, among.stop, *excluding, limit),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            raise InvalidSearch(str(exc)) from exc
+        return [StoredMessage(MessageRef(conversation_id, seq), json.loads(message)) for seq, message in rows]
+
+    def additions(self, conversation_id: str) -> dict[int, Addition]:
+        """What the proxy added to the conversation's messages, by position."""
+        rows = self._db.execute(
+            "SELECT seq, text, query FROM additions WHERE conversation_id = ?", (conversation_id,)
+        )
+        return {seq: Addition(text, query) for seq, text, query in rows}
+
     def unembedded(self, *, limit: int, after: MessageRef | None = None) -> list[StoredMessage]:
         """Up to `limit` transcript messages that have no embedding yet, in conversation and
         position order, starting after `after` (so a pass can move past one it couldn't embed)."""
@@ -432,7 +478,15 @@ class Store:
                 "INSERT INTO transcript (conversation_id, seq, message, prefix_hash) VALUES (?, ?, ?, ?)",
                 [
                     (conversation_id, start + i, json.dumps(message, ensure_ascii=False), prefix_hash)
-                    for i, (message, prefix_hash) in enumerate(rows)
+                    for i, (message, prefix_hash, _) in enumerate(rows)
+                ],
+            )
+            self._db.executemany(
+                "INSERT INTO additions (conversation_id, seq, text, query) VALUES (?, ?, ?, ?)",
+                [
+                    (conversation_id, start + i, row.addition.text, row.addition.query)
+                    for i, row in enumerate(rows)
+                    if row.addition is not None
                 ],
             )
             # The new messages, and a new branch's copies of its parent's, join the index.
@@ -440,7 +494,7 @@ class Store:
 
     def delete(self, conversation_id: str) -> int:
         """Delete the conversation and everything stored for it: its transcript, the messages'
-        full-text index rows and embeddings, and its snapshots. Returns how many transcript
+        full-text index rows, embeddings and additions, and its snapshots. Returns how many transcript
         messages went. A conversation that others branch from is refused (HasBranches): they
         name it as their parent."""
         with self._db:
@@ -461,6 +515,7 @@ class Store:
             if self.has_vector_table:
                 self._db.executemany("DELETE FROM transcript_vec WHERE rowid = ?", keys)
             self._db.execute("DELETE FROM message_keys WHERE conversation_id = ?", (conversation_id,))
+            self._db.execute("DELETE FROM additions WHERE conversation_id = ?", (conversation_id,))
             messages = self._db.execute("DELETE FROM transcript WHERE conversation_id = ?", (conversation_id,)).rowcount
             self._db.execute("DELETE FROM snapshots WHERE conversation_id = ?", (conversation_id,))
             self._db.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))

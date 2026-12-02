@@ -51,7 +51,7 @@ The word-for-word record of every message in a conversation, kept even after tho
 _Avoid_: log, history (the messages a harness sends), archive
 
 **Full-text index**:
-The keyword index over every transcript message, thinking included, kept in step as messages are recorded. v2 retrieval will search it.
+The keyword index over every transcript message, thinking included, kept in step as messages are recorded. Retrieval searches it.
 _Avoid_: search index, FTS (except when naming SQLite's FTS5)
 
 **Embedding**:
@@ -71,6 +71,10 @@ _Avoid_: recall, RAG, memory search
 **Retrieved snippet**:
 One piece of out-of-view transcript that retrieval brought back, carried in a turn's user message. It stays with that message, unchanged, until compaction folds the message away.
 _Avoid_: chunk, context, hit (except for a search result before it is chosen)
+
+**Addition**:
+Something the proxy, not the harness or the model, put beside a message in the model's view: retrieved snippets, and hidden lookup calls and results. It is stored beside its message, never in the transcript, and sent unchanged on every later turn until compaction folds that message away.
+_Avoid_: injection, augmentation
 
 **Lookup tool**:
 A tool the proxy offers the model in managed conversations and answers itself, so the model can search the out-of-view transcript when it chooses to. The harness never sees the tool's calls or results.
