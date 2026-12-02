@@ -24,5 +24,5 @@ def test_a_helper_two_test_files_need_lives_in_a_shared_module() -> None:
     copied = {name: files for name, files in defined_in.items() if len(files) > 1}
     assert not copied, (
         f"helpers defined in more than one test file: {copied}. Move each into a shared module "
-        "(tests/conversations.py, tests/compacting.py or tests/samples.py) and import it."
+        "(tests/conversations.py, tests/compacting.py, tests/retrieving.py or tests/samples.py) and import it."
     )

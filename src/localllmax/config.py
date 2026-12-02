@@ -128,6 +128,9 @@ class ManagedSettings:
     # A user message shorter than this many characters is searched together with the text of
     # the model's reply before it, so "yes, do that" finds what was being discussed.
     short_query_chars: int = 200
+    # The most lookups the model may make in one reply; a further call is answered with a
+    # message saying the limit is reached (ADR 0007).
+    max_lookups_per_reply: int = 3
 
 
 @dataclass(frozen=True)
@@ -192,6 +195,9 @@ class Profile:
     # Managed only: once the conversation is compacted, each new user message brings back the
     # out-of-view messages that match it (retrieval).
     retrieval: bool = False
+    # Managed only: once the conversation is compacted, the model is offered the lookup tool,
+    # which the proxy answers itself (ADR 0007).
+    lookup_tool: bool = False
 
 
 @dataclass(frozen=True)
@@ -272,6 +278,8 @@ def _parse_managed(
         )
     if managed.short_query_chars < 0:
         raise ValueError("managed.short_query_chars can't be below 0")
+    if managed.max_lookups_per_reply < 0:
+        raise ValueError("managed.max_lookups_per_reply can't be below 0")
     if any(p.kind == "managed" for p in profiles.values()) and managed.compaction_upstream not in upstreams:
         raise ValueError(
             f"managed profiles need the compaction upstream {managed.compaction_upstream!r}; "
@@ -336,14 +344,7 @@ def _parse_profile(
         raise ValueError(
             f"profile {name!r} has thinking level {level!r}; levels: {', '.join(thinking.levels)}"
         )
-    if kind != "managed" and "retrieval" in raw:
-        raise ValueError(
-            f"profile {name!r} sets `retrieval`, which only managed profiles have: a {kind} profile's "
-            "history reaches the model as sent"
-        )
-    retrieval = raw.get("retrieval", kind == "managed")
-    if not isinstance(retrieval, bool):
-        raise ValueError(f"profile {name!r} has retrieval {retrieval!r}; it must be true or false")
+    retrieval, lookup_tool = (_managed_switch(raw, name, kind, key) for key in ("retrieval", "lookup_tool"))
     return Profile(
         name=name,
         kind=kind,
@@ -352,7 +353,22 @@ def _parse_profile(
         sampling_overrides=dict(raw.get("sampling", {})),
         default_thinking_level=level,
         retrieval=retrieval,
+        lookup_tool=lookup_tool,
     )
+
+
+def _managed_switch(raw: dict[str, Any], name: str, kind: str, key: str) -> bool:
+    """A switch only managed profiles have (on unless switched off); a config error on another
+    kind of profile."""
+    if kind != "managed" and key in raw:
+        raise ValueError(
+            f"profile {name!r} sets `{key}`, which only managed profiles have: a {kind} profile's "
+            "history reaches the model as sent"
+        )
+    value = raw.get(key, kind == "managed")
+    if not isinstance(value, bool):
+        raise ValueError(f"profile {name!r} has {key} {value!r}; it must be true or false")
+    return value
 
 
 def _is_loopback(host: str) -> bool:

@@ -31,7 +31,7 @@ the checks instead: ruff, mypy (strict) and pytest, run by `.githooks/pre-commit
 - Tests sit at the HTTP boundary with the fake llama-servers in `tests/fakes.py`. Hardware
   behaviour is checked by the evals.
 - A helper that more than one test file needs lives in the shared module whose subject it fits
-  (`tests/conversations.py`, `tests/compacting.py`, `tests/samples.py`). `tests/test_conventions.py`
+  (`tests/conversations.py`, `tests/compacting.py`, `tests/retrieving.py`, `tests/samples.py`). `tests/test_conventions.py`
   catches one copied between test files.
 - Test names state the behaviour in glossary terms.
 

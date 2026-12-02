@@ -73,11 +73,12 @@ CREATE TABLE IF NOT EXISTS message_keys (
 );
 -- The full-text index over every transcript message, for retrieval.
 CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5(content, thinking);
--- What the proxy added to a transcript message in the model's view (ADR 0006): the retrieved
--- snippets after a user message's text, exactly as the model saw them, the query that found
--- them, the positions (a JSON list) of the messages they came from, and each snippet with its
--- source and scores (JSON, for the admin API). Kept beside the message, so the transcript
--- stays what was said.
+-- What the proxy added to a transcript message in the model's view (ADR 0006), exactly as the
+-- model saw it: the retrieved snippets after a user message's text and the query that found
+-- them, or the hidden lookup rounds before a reply (JSON messages). Also the positions (a JSON
+-- list) of the messages they brought back, and, for the admin API, each snippet's source and
+-- scores and each lookup's query and result (JSON). Kept beside the message, so the
+-- transcript stays what was said.
 CREATE TABLE IF NOT EXISTS additions (
     conversation_id TEXT NOT NULL,
     seq INTEGER NOT NULL,
@@ -85,6 +86,8 @@ CREATE TABLE IF NOT EXISTS additions (
     query TEXT NOT NULL,
     sources TEXT NOT NULL DEFAULT '[]',
     snippets TEXT NOT NULL DEFAULT '[]',
+    rounds TEXT NOT NULL DEFAULT '[]',
+    lookups TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (conversation_id, seq),
     FOREIGN KEY (conversation_id, seq) REFERENCES transcript (conversation_id, seq)
 );
@@ -100,6 +103,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS transcript_vec USING vec0(
 );
 """
 
+# An addition's columns after its key, in Addition's field order: read, written and copied to a
+# branch whole.
+_ADDITION_COLUMNS = "text, query, sources, snippets, rounds, lookups"
+_ADDITION_PLACEHOLDERS = ", ".join("?" * (2 + len(_ADDITION_COLUMNS.split(", "))))
+
 # Columns added after the first release, for stores created before them. Older transcript rows
 # have no prefix hash and so never prefix-match; their conversations still continue by header.
 _ADDED_COLUMNS = {
@@ -112,7 +120,7 @@ _ADDED_COLUMNS = {
     },
     "transcript": {"prefix_hash": "TEXT", "embedding": "BLOB"},
     "snapshots": {"core_memory": "TEXT NOT NULL DEFAULT '[]'"},
-    "additions": {"sources": "TEXT NOT NULL DEFAULT '[]'", "snippets": "TEXT NOT NULL DEFAULT '[]'"},
+    "additions": {column: "TEXT NOT NULL DEFAULT '[]'" for column in ("sources", "snippets", "rounds", "lookups")},
 }
 
 
@@ -146,28 +154,57 @@ class RetrievedSnippet(NamedTuple):
         return cls(MessageRef(**data["source"]), data["text"], SnippetScores(**data["scores"]))
 
 
+class Lookup(NamedTuple):
+    """One call of the lookup tool: the query the model searched for, the result as the model
+    saw it, and the snippets in that result with their sources and scores."""
+
+    query: str
+    result: str
+    snippets: tuple[RetrievedSnippet, ...]
+
+    def as_json(self) -> dict[str, Any]:
+        """As stored, and as the admin API shows it."""
+        return {"query": self.query, "result": self.result, "snippets": [s.as_json() for s in self.snippets]}
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> Lookup:
+        return cls(data["query"], data["result"], tuple(RetrievedSnippet.from_json(s) for s in data["snippets"]))
+
+
 class Addition(NamedTuple):
-    """What the proxy added to a message in the model's view: `text` goes after the message's
-    own text; `query` is what found it; `sources` are the positions of the messages it brought
-    back (in the conversation searched), and `snippets` each snippet with its source and scores.
-    The sources repeat the snippets' positions, but additions stored before snippets were
+    """What the proxy added to a message in the model's view, of one of two kinds.
+
+    Retrieved snippets: `text` goes after the message's own text; `query` is what found it, and
+    `snippets` each snippet with its source and scores.
+
+    Lookups: `rounds` go before the message, the hidden calls of the lookup tool and their
+    results exactly as the model saw them; `lookups` each call's query, result and snippets.
+
+    Either way, `sources` are the positions of the messages it brought back (in the conversation
+    searched). They repeat the snippets' positions, but additions stored before snippets were
     recorded one by one have only the sources, which retrieval still needs."""
 
-    text: str
-    query: str
+    text: str = ""
+    query: str = ""
     sources: tuple[int, ...] = ()
     snippets: tuple[RetrievedSnippet, ...] = ()
+    rounds: tuple[dict[str, Any], ...] = ()
+    lookups: tuple[Lookup, ...] = ()
 
     @property
     def kind(self) -> str:
-        # Every addition is retrieved snippets for now; hidden lookups will store a kind of their own.
-        return "retrieved_snippets"
+        return "lookups" if self.rounds else "retrieved_snippets"
 
     def snippets_json(self) -> list[dict[str, Any]]:
         return [snippet.as_json() for snippet in self.snippets]
 
+    def lookups_json(self) -> list[dict[str, Any]]:
+        return [lookup.as_json() for lookup in self.lookups]
+
     def as_json(self) -> dict[str, Any]:
         """As the admin API shows it."""
+        if self.rounds:
+            return {"kind": self.kind, "rounds": list(self.rounds), "lookups": self.lookups_json()}
         return {"kind": self.kind, "query": self.query, "text": self.text, "snippets": self.snippets_json()}
 
 
@@ -244,6 +281,10 @@ class Corpus:
     conversation_id: str
     among: range
     excluding: tuple[int, ...]
+
+    def excluding_also(self, positions: Collection[int]) -> Corpus:
+        """The same corpus without the messages at these positions too."""
+        return Corpus(self.conversation_id, self.among, tuple(sorted({*self.excluding, *positions})))
 
     def where(self, keys: str) -> tuple[str, tuple[Any, ...]]:
         """An SQL condition, and its parameters, holding for the message_keys rows (named
@@ -437,11 +478,18 @@ class Store:
     def additions(self, conversation_id: str) -> dict[int, Addition]:
         """What the proxy added to the conversation's messages, by position."""
         rows = self._db.execute(
-            "SELECT seq, text, query, sources, snippets FROM additions WHERE conversation_id = ?", (conversation_id,)
+            f"SELECT seq, {_ADDITION_COLUMNS} FROM additions WHERE conversation_id = ?", (conversation_id,)
         )
         return {
-            seq: Addition(text, query, tuple(json.loads(sources)), _decode_snippets(snippets))
-            for seq, text, query, sources, snippets in rows
+            seq: Addition(
+                text,
+                query,
+                tuple(json.loads(sources)),
+                tuple(RetrievedSnippet.from_json(s) for s in json.loads(snippets)),
+                tuple(json.loads(rounds)),
+                tuple(Lookup.from_json(lookup) for lookup in json.loads(lookups)),
+            )
+            for seq, text, query, sources, snippets, rounds, lookups in rows
         }
 
     def shared_additions(self, branch_of: BranchPoint) -> dict[int, Addition]:
@@ -573,11 +621,10 @@ class Store:
                     " WHERE conversation_id = ? AND seq < ? ORDER BY seq",
                     (conversation_id, branch_of.parent_id, branch_of.shared),
                 )
-                # The additions shared_additions reads for the branch's first turn, copied whole:
-                # a column added for another kind of addition must be added here too.
+                # The additions shared_additions reads for the branch's first turn, copied whole.
                 self._db.execute(
-                    "INSERT INTO additions (conversation_id, seq, text, query, sources, snippets)"
-                    " SELECT ?, seq, text, query, sources, snippets FROM additions"
+                    f"INSERT INTO additions (conversation_id, seq, {_ADDITION_COLUMNS})"
+                    f" SELECT ?, seq, {_ADDITION_COLUMNS} FROM additions"
                     " WHERE conversation_id = ? AND seq < ?",
                     (conversation_id, branch_of.parent_id, branch_of.shared),
                 )
@@ -598,8 +645,7 @@ class Store:
                 ],
             )
             self._db.executemany(
-                "INSERT INTO additions (conversation_id, seq, text, query, sources, snippets)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
+                f"INSERT INTO additions (conversation_id, seq, {_ADDITION_COLUMNS}) VALUES ({_ADDITION_PLACEHOLDERS})",
                 [
                     (
                         conversation_id,
@@ -608,6 +654,8 @@ class Store:
                         row.addition.query,
                         json.dumps(row.addition.sources),
                         json.dumps(row.addition.snippets_json(), ensure_ascii=False),
+                        json.dumps(row.addition.rounds, ensure_ascii=False),
+                        json.dumps(row.addition.lookups_json(), ensure_ascii=False),
                     )
                     for i, row in enumerate(rows)
                     if row.addition is not None
@@ -695,10 +743,6 @@ class Store:
 
 def _decode_core_memory(stored: str) -> tuple[str, ...]:
     return tuple(json.loads(stored))
-
-
-def _decode_snippets(stored: str) -> tuple[RetrievedSnippet, ...]:
-    return tuple(RetrievedSnippet.from_json(snippet) for snippet in json.loads(stored))
 
 
 def _blob(vector: Sequence[float]) -> bytes:

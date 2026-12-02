@@ -23,6 +23,7 @@ from localllmax.compaction import Compactor
 from localllmax.config import Config, Upstream
 from localllmax.embedding import Embedder
 from localllmax.governor import InvalidRequest, ThinkingWatcher
+from localllmax.lookup import Lookups, RoundFailed, with_lookup_tool
 from localllmax.managed import ConversationMismatch, ManagedTurn, plan_turn
 from localllmax.retrieval import Retrieval, Retriever, log_retrieval
 from localllmax.slot import GenerationSlot
@@ -187,6 +188,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             return Response(status_code=HARNESS_LEFT_STATUS)
         upstream_body = prepared.body
         turn = None
+        lookups: Lookups | None = None
         reply_headers: dict[str, str] = {}
         if managed:
             # Planned while holding the slot, so two requests can't both extend the same transcript.
@@ -205,6 +207,19 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 if retrieval.addition is not None:
                     turn.add(retrieval.addition)
             upstream_body = {**prepared.body, "messages": turn.prompt}
+            # From the first compaction on, the prompt's start has changed anyway: the lookup tool
+            # joins the tools there, and stays (ADR 0007). Only where the proxy can answer it:
+            # streamed replies don't answer lookups yet (#36), and a harness must never get a
+            # call of a tool it didn't offer.
+            if profile.lookup_tool and turn.out_of_view is not None and not body.get("stream"):
+                upstream_body = with_lookup_tool(upstream_body)
+                lookups = Lookups(
+                    retriever,
+                    turn.out_of_view,
+                    limit=config.managed.max_lookups_per_reply,
+                    conversation_id=turn.conversation_id,
+                    shown=retrieval.sources if retrieval is not None else (),
+                )
             # So a harness that sent no header can name the conversation from now on.
             reply_headers[CONVERSATION_HEADER] = turn.conversation_id
 
@@ -218,10 +233,21 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             except (httpx.HTTPError, ValueError, KeyError):
                 return None
 
+        async def generate_round(messages: list[dict[str, Any]]) -> httpx.Response:
+            """One more round of the reply, for the model's view with the lookup rounds so far."""
+            return await client.post(f"{upstream_url}{api.path}", json={**upstream_body, "messages": messages})
+
         if not body.get("stream"):
             try:
                 reply = await client.send(upstream_request)
-                if reply.status_code == 200 and turn is not None and turn.record_whole(reply.json()):
+                payload = reply.json() if reply.status_code == 200 else {}
+                if lookups is not None and reply.status_code == 200:
+                    try:
+                        payload = await lookups.run(payload, upstream_body["messages"], generate_round)
+                    except RoundFailed as failed:
+                        reply = failed.response
+                addition = lookups.addition() if lookups is not None else None
+                if reply.status_code == 200 and turn is not None and turn.record_whole(payload, addition=addition):
                     after_recording(turn, upstream_url, upstream_body)
             except httpx.TransportError as exc:
                 return upstream_unavailable(api, upstream_url, exc)
@@ -229,12 +255,13 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 hold.release()
             if reply.status_code != 200:
                 return relay_engine_error(api, reply.status_code, reply.content)
-            payload = reply.json()
             usage.observe_completion(payload)
             await usage.log(count_tokens)
             if prepared.thinking_on:
                 ThinkingWatcher(config.thinking, profile.name, prepared).observe_completion(payload)
-            return Response(reply.content, media_type="application/json", headers=reply_headers)
+            # A reply without lookups reaches the harness as the engine sent it, byte for byte.
+            content = reply.content if addition is None else json.dumps(payload).encode()
+            return Response(content, media_type="application/json", headers=reply_headers)
 
         try:
             reply = await client.send(upstream_request, stream=True)
