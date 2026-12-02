@@ -325,8 +325,14 @@ With `up` running (and the same `--config` as `up`):
 .\.venv\Scripts\python -m evals.recall                          # every profile, plus 6 LongMemEval questions
 .\.venv\Scripts\python -m evals.recall --longmemeval 0 --profiles qwen3.8-managed   # planted facts only
 .\.venv\Scripts\python -m evals.recall --skip-planted --longmemeval 30              # a bigger LongMemEval subset
+# LongMemEval under managed profiles that differ only in `retrieval` and `lookup_tool`. Define
+# them in the eval's config: here `qwen3.8-managed-v1` is a copy of qwen3.8-managed with
+# `retrieval = false` and `lookup_tool = false`, which behaves as v1 did.
+.\.venv\Scripts\python -m evals.recall --longmemeval 30 --longmemeval-profiles qwen3.8-managed-v1,qwen3.8-managed
 ```
 
 Each LongMemEval question feeds about 125K tokens of chat history through compaction, which
-takes several minutes. The eval's conversations are stored like any others, so point `up` at a
+takes several minutes (per profile it runs under). The report lists every answer with the
+retrieved snippets the proxy added to its question and the lookups the model made in it, and
+gives their mean per profile. The eval's conversations are stored like any others, so point `up` at a
 config with its own `[store] path` to keep them out of your own.
