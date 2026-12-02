@@ -97,7 +97,12 @@ def admin_routes(store: Store, jobs: BackgroundJobs) -> list[Route]:
         messages = store.transcript(conversation_id)
         if messages is None:
             return _no_conversation(conversation_id)
-        return JSONResponse({"conversation_id": conversation_id, "messages": messages})
+        # Beside the transcript, never in it: what the proxy added to its messages in the
+        # model's view, so an operator can see why the model knew what it knew.
+        additions = [
+            {"seq": seq, **addition.as_json()} for seq, addition in sorted(store.additions(conversation_id).items())
+        ]
+        return JSONResponse({"conversation_id": conversation_id, "messages": messages, "additions": additions})
 
     return [
         Route("/admin/global-memory", get_global_memory, methods=["GET"]),

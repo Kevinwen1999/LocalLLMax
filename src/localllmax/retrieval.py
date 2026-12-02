@@ -32,7 +32,7 @@ from typing import Any, NamedTuple
 from localllmax.config import ManagedSettings
 from localllmax.embedding import Embedder, QueryNotEmbedded
 from localllmax.managed import ManagedTurn, RetrievalRequest
-from localllmax.store import Addition, Corpus, Store
+from localllmax.store import Addition, Corpus, MessageRef, RetrievedSnippet, SnippetScores, Store
 from localllmax.text import estimated_tokens, searchable_text
 
 log = logging.getLogger("localllmax.retrieval")
@@ -87,19 +87,24 @@ class Retrieval:
             f"<{BLOCK_TAG}>\n{BLOCK_INTRO}\n\n{passages}\n</{BLOCK_TAG}>",
             self.query.text,
             tuple(snippet.seq for snippet in self.snippets),
+            tuple(
+                RetrievedSnippet(MessageRef(self.corpus.conversation_id, snippet.seq), snippet.passage(), snippet.scores)
+                for snippet in self.snippets
+            ),
         )
 
 
 class Snippet(NamedTuple):
     """One retrieved snippet: from the message at position `seq`, whose role it was, how many
     turns before this one, whether it is that message's thinking rather than what it said
-    (labelled as reasoning for the model), and its text."""
+    (labelled as reasoning for the model), its text, and how retrieval scored the message."""
 
     seq: int
     role: str
     turns_ago: int
     thinking: bool
     text: str
+    scores: SnippetScores
 
     def passage(self) -> str:
         """The snippet as the model sees it, labelled."""
@@ -151,12 +156,9 @@ class Retriever:
         similarity = self._store.similarities(corpus, query.embedding) if query.embedding is not None else {}
         words = query_words(query.text)
         keywords = " OR ".join(f'"{word}"' for word in words)
-        by_words = [
-            seq
-            for seq in (self._store.search_corpus(corpus, keywords, limit=RANKED_HITS) if keywords else [])
-            # A message without an embedding can't be judged against the floor, so it keeps its place.
-            if similarity.get(seq, floor) >= floor
-        ]
+        bm25_by_position = self._store.search_corpus(corpus, keywords, limit=RANKED_HITS) if keywords else {}
+        # A message without an embedding can't be judged against the floor, so it keeps its place.
+        by_words = [seq for seq in bm25_by_position if similarity.get(seq, floor) >= floor]
         by_meaning = sorted((seq for seq, s in similarity.items() if s >= floor), key=similarity.__getitem__, reverse=True)
         by_meaning = by_meaning[:RANKED_HITS]
         fused = fuse([by_words, by_meaning])
@@ -164,9 +166,12 @@ class Retriever:
         # Best first, until the next one won't fit the allowance.
         chosen: list[Snippet] = []
         room = self._settings.retrieval_allowance_tokens
-        for seq in fused:
+        for seq, fused_score in fused.items():
+            scores = SnippetScores(
+                fused_score, _rank(by_words, seq), bm25_by_position.get(seq), _rank(by_meaning, seq), similarity.get(seq)
+            )
             snippet = _snippet(
-                seq, messages[seq], set(words), request.turns_ago(seq), self._settings.snippet_clip_chars
+                seq, messages[seq], set(words), request.turns_ago(seq), self._settings.snippet_clip_chars, scores
             )
             if snippet is None:
                 continue
@@ -186,14 +191,19 @@ class Retriever:
         )
 
 
-def fuse(rankings: Sequence[Sequence[int]]) -> list[int]:
-    """Reciprocal rank fusion: the positions in any of the rankings, best first by the sum of
-    1 / (RRF_K + rank) over the rankings each is in."""
+def fuse(rankings: Sequence[Sequence[int]]) -> dict[int, float]:
+    """Reciprocal rank fusion: the positions in any of the rankings, best first, each with its
+    score, the sum of 1 / (RRF_K + rank) over the rankings it is in."""
     scores: dict[int, float] = {}
     for ranking in rankings:
         for rank, seq in enumerate(ranking, start=1):
             scores[seq] = scores.get(seq, 0.0) + 1.0 / (RRF_K + rank)
-    return sorted(scores, key=scores.__getitem__, reverse=True)
+    return dict(sorted(scores.items(), key=lambda item: item[1], reverse=True))
+
+
+def _rank(ranking: list[int], seq: int) -> int | None:
+    """Where the position is in the ranking, from 1; None if it isn't there."""
+    return ranking.index(seq) + 1 if seq in ranking else None
 
 
 def query_words(text: str) -> list[str]:
@@ -210,13 +220,15 @@ def _words(text: str) -> list[str]:
     return [word for _, word in _words_at(text)]
 
 
-def _snippet(seq: int, message: dict[str, Any], words: set[str], turns_ago: int, window: int) -> Snippet | None:
+def _snippet(
+    seq: int, message: dict[str, Any], words: set[str], turns_ago: int, window: int, scores: SnippetScores
+) -> Snippet | None:
     """The snippet for a hit: what the message said, or its thinking when only that matched
     the query's words, clipped to `window` characters; None if there is nothing to show."""
     said, thinking = searchable_text(message)
     from_thinking = not words.intersection(_words(said)) and bool(words.intersection(_words(thinking)))
     text = clip(thinking if from_thinking else said, words, window)
-    return Snippet(seq, message.get("role", ""), turns_ago, from_thinking, text) if text else None
+    return Snippet(seq, message.get("role", ""), turns_ago, from_thinking, text, scores) if text else None
 
 
 def clip(text: str, words: set[str], window: int) -> str:

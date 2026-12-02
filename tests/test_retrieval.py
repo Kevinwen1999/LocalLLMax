@@ -758,3 +758,52 @@ async def test_deleting_a_conversation_leaves_none_of_its_snippets_behind(
     engine.reply_json(completion("Good.", "Fine."))
     await send(proxy, doomed, [*history, reply("Port 8443."), user("Thanks.")])
     assert engine.requests[-1]["messages"][len(history) - 1] == ASK_RELAY
+
+
+async def test_the_admin_transcript_shows_a_turn_s_snippets_with_their_query_sources_and_scores(
+    hybrid: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    history = [*await compacted(hybrid, engine, worker), ASK_RELAY]
+    engine.reply_json(completion("Port 8443.", "Found it."))
+    conversation = conversation_of(await send(hybrid, None, history))
+    block = added_to(engine.requests[-1]["messages"][-1], ASK_RELAY)
+
+    response = (await hybrid.get(f"/admin/conversations/{conversation}/transcript")).json()
+
+    # The transcript itself is still what was said.
+    assert [m["content"] for m in response["messages"]] == [m["content"] for m in history] + ["Port 8443."]
+    [addition] = response["additions"]
+    assert addition["seq"] == len(history) - 1
+    assert addition["kind"] == "retrieved_snippets"
+    assert addition["query"] == ASK_RELAY["content"]
+    assert f"\n\n{addition['text']}" == block
+    snippets = addition["snippets"]
+    assert [s["text"] for s in snippets] == passages(block)
+    for snippet in snippets:
+        source = snippet["source"]
+        assert source["conversation_id"] == conversation
+        assert response["messages"][source["seq"]]["content"] in snippet["text"]
+    # Both relay messages, found by their words and by their meaning; best first.
+    assert {response["messages"][s["source"]["seq"]]["content"] for s in snippets} == {
+        RELAY_QUESTION["content"], RELAY_ANSWER
+    }
+    for snippet in snippets:
+        scores = snippet["scores"]
+        assert scores["rank_by_words"] in (1, 2) and scores["bm25"] > 0
+        assert scores["rank_by_meaning"] in (1, 2) and scores["similarity"] == pytest.approx(1.0)
+    assert snippets[0]["scores"]["fused"] >= snippets[1]["scores"]["fused"] > 0
+
+
+async def test_messages_without_additions_show_none_in_the_admin_transcript(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer
+) -> None:
+    engine.reply_json(completion(RELAY_ANSWER, thinking(1)))
+    conversation = conversation_of(await send(proxy, None, [SYSTEM, RELAY_QUESTION]))
+
+    response = (await proxy.get(f"/admin/conversations/{conversation}/transcript")).json()
+
+    assert response == {
+        "conversation_id": conversation,
+        "messages": [SYSTEM, RELAY_QUESTION, {**reply(RELAY_ANSWER), "reasoning_content": thinking(1)}],
+        "additions": [],
+    }

@@ -75,14 +75,16 @@ CREATE TABLE IF NOT EXISTS message_keys (
 CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5(content, thinking);
 -- What the proxy added to a transcript message in the model's view (ADR 0006): the retrieved
 -- snippets after a user message's text, exactly as the model saw them, the query that found
--- them, and the positions (a JSON list) of the messages they came from. Kept beside the
--- message, so the transcript stays what was said.
+-- them, the positions (a JSON list) of the messages they came from, and each snippet with its
+-- source and scores (JSON, for the admin API). Kept beside the message, so the transcript
+-- stays what was said.
 CREATE TABLE IF NOT EXISTS additions (
     conversation_id TEXT NOT NULL,
     seq INTEGER NOT NULL,
     text TEXT NOT NULL,
     query TEXT NOT NULL,
     sources TEXT NOT NULL DEFAULT '[]',
+    snippets TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (conversation_id, seq),
     FOREIGN KEY (conversation_id, seq) REFERENCES transcript (conversation_id, seq)
 );
@@ -110,18 +112,63 @@ _ADDED_COLUMNS = {
     },
     "transcript": {"prefix_hash": "TEXT", "embedding": "BLOB"},
     "snapshots": {"core_memory": "TEXT NOT NULL DEFAULT '[]'"},
-    "additions": {"sources": "TEXT NOT NULL DEFAULT '[]'"},
+    "additions": {"sources": "TEXT NOT NULL DEFAULT '[]'", "snippets": "TEXT NOT NULL DEFAULT '[]'"},
 }
+
+
+class SnippetScores(NamedTuple):
+    """How retrieval scored the message a snippet came from (the whole message, even when the
+    snippet is its thinking): its reciprocal rank fusion score, its rank (from 1) and BM25 score
+    in the ranking by words, and its rank in the ranking by meaning, None where that ranking
+    didn't have it; and its cosine similarity to the query, whenever both had an embedding."""
+
+    fused: float
+    rank_by_words: int | None
+    bm25: float | None
+    rank_by_meaning: int | None
+    similarity: float | None
+
+
+class RetrievedSnippet(NamedTuple):
+    """One retrieved snippet in an addition: the message it came from, the passage as the model
+    saw it, and how retrieval scored that message."""
+
+    source: MessageRef
+    text: str
+    scores: SnippetScores
+
+    def as_json(self) -> dict[str, Any]:
+        """As stored, and as the admin API shows it."""
+        return {"source": self.source._asdict(), "text": self.text, "scores": self.scores._asdict()}
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> RetrievedSnippet:
+        return cls(MessageRef(**data["source"]), data["text"], SnippetScores(**data["scores"]))
 
 
 class Addition(NamedTuple):
     """What the proxy added to a message in the model's view: `text` goes after the message's
     own text; `query` is what found it; `sources` are the positions of the messages it brought
-    back (in the conversation searched)."""
+    back (in the conversation searched), and `snippets` each snippet with its source and scores.
+    The sources repeat the snippets' positions, but additions stored before snippets were
+    recorded one by one have only the sources, which retrieval still needs."""
 
     text: str
     query: str
     sources: tuple[int, ...] = ()
+    snippets: tuple[RetrievedSnippet, ...] = ()
+
+    @property
+    def kind(self) -> str:
+        # Every addition is retrieved snippets for now; hidden lookups will store a kind of their own.
+        return "retrieved_snippets"
+
+    def snippets_json(self) -> list[dict[str, Any]]:
+        return [snippet.as_json() for snippet in self.snippets]
+
+    def as_json(self) -> dict[str, Any]:
+        """As the admin API shows it."""
+        return {"kind": self.kind, "query": self.query, "text": self.text, "snippets": self.snippets_json()}
 
 
 class TranscriptRow(NamedTuple):
@@ -343,18 +390,19 @@ class Store:
             raise InvalidSearch(str(exc)) from exc
         return [MessageRef(*row) for row in rows]
 
-    def search_corpus(self, corpus: Corpus, fts_query: str, *, limit: int) -> list[int]:
-        """The positions of the corpus's messages that match an FTS5 query, best match first."""
+    def search_corpus(self, corpus: Corpus, fts_query: str, *, limit: int) -> dict[int, float]:
+        """The positions of the corpus's messages that match an FTS5 query, best match first,
+        each with its BM25 score (higher is better)."""
         where, params = corpus.where("k")
         try:
             rows = self._db.execute(
-                "SELECT k.seq FROM transcript_fts f JOIN message_keys k ON k.id = f.rowid"
+                "SELECT k.seq, -f.rank FROM transcript_fts f JOIN message_keys k ON k.id = f.rowid"
                 f" WHERE transcript_fts MATCH ? AND {where} ORDER BY f.rank LIMIT ?",
                 (fts_query, *params, limit),
             ).fetchall()
         except sqlite3.OperationalError as exc:
             raise InvalidSearch(str(exc)) from exc
-        return [seq for (seq,) in rows]
+        return dict(rows)
 
     def similarities(self, corpus: Corpus, embedding: Sequence[float]) -> dict[int, float]:
         """The cosine similarity to `embedding` of each of the corpus's messages that has an
@@ -389,9 +437,12 @@ class Store:
     def additions(self, conversation_id: str) -> dict[int, Addition]:
         """What the proxy added to the conversation's messages, by position."""
         rows = self._db.execute(
-            "SELECT seq, text, query, sources FROM additions WHERE conversation_id = ?", (conversation_id,)
+            "SELECT seq, text, query, sources, snippets FROM additions WHERE conversation_id = ?", (conversation_id,)
         )
-        return {seq: Addition(text, query, tuple(json.loads(sources))) for seq, text, query, sources in rows}
+        return {
+            seq: Addition(text, query, tuple(json.loads(sources)), _decode_snippets(snippets))
+            for seq, text, query, sources, snippets in rows
+        }
 
     def shared_additions(self, branch_of: BranchPoint) -> dict[int, Addition]:
         """The parent's additions on the messages a branch shares with it, which the branch's
@@ -525,8 +576,9 @@ class Store:
                 # The additions shared_additions reads for the branch's first turn, copied whole:
                 # a column added for another kind of addition must be added here too.
                 self._db.execute(
-                    "INSERT INTO additions (conversation_id, seq, text, query, sources)"
-                    " SELECT ?, seq, text, query, sources FROM additions WHERE conversation_id = ? AND seq < ?",
+                    "INSERT INTO additions (conversation_id, seq, text, query, sources, snippets)"
+                    " SELECT ?, seq, text, query, sources, snippets FROM additions"
+                    " WHERE conversation_id = ? AND seq < ?",
                     (conversation_id, branch_of.parent_id, branch_of.shared),
                 )
                 self._db.execute(
@@ -546,9 +598,17 @@ class Store:
                 ],
             )
             self._db.executemany(
-                "INSERT INTO additions (conversation_id, seq, text, query, sources) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO additions (conversation_id, seq, text, query, sources, snippets)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
                 [
-                    (conversation_id, start + i, row.addition.text, row.addition.query, json.dumps(row.addition.sources))
+                    (
+                        conversation_id,
+                        start + i,
+                        row.addition.text,
+                        row.addition.query,
+                        json.dumps(row.addition.sources),
+                        json.dumps(row.addition.snippets_json(), ensure_ascii=False),
+                    )
                     for i, row in enumerate(rows)
                     if row.addition is not None
                 ],
@@ -635,6 +695,10 @@ class Store:
 
 def _decode_core_memory(stored: str) -> tuple[str, ...]:
     return tuple(json.loads(stored))
+
+
+def _decode_snippets(stored: str) -> tuple[RetrievedSnippet, ...]:
+    return tuple(RetrievedSnippet.from_json(snippet) for snippet in json.loads(stored))
 
 
 def _blob(vector: Sequence[float]) -> bytes:
