@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ from tests.compacting import (
     thinking,
     wait_for_background,
 )
-from tests.conftest import COMPACTING_CONFIG, RETRIEVAL_CONFIG, make_proxy, upstreams
+from tests.conftest import COMPACTING_CONFIG, EMBEDDINGS_UPSTREAM, RETRIEVAL_CONFIG, make_proxy, upstreams
 from tests.conversations import SYSTEM, completion, conversation_of, reply, send, transcript, user
 from tests.fakes import FakeLlamaServer
 
@@ -33,12 +34,30 @@ RELAY_QUESTION = user("Which port should the relay listen on for clients now?")
 RELAY_ANSWER = "The relay listens on port 8443 for every client connection."
 ASK_RELAY = user("Remind me which port the relay listens on?")
 BLOCK_START = "\n\n<from_earlier_in_this_conversation>"
+# Close in meaning to the relay messages (by the fake embeddings, see `meanings`), but sharing
+# no word with anything said or thought in the turns that leave the view.
+ASK_FORWARDER = user("What number did our forwarder bind to?")
+RELAY_MEANING = {"relay": 0, "forwarder": 0}
+
+# Retrieval by keywords and by meaning: the embeddings upstream embeds the messages and queries.
+HYBRID_CONFIG = RETRIEVAL_CONFIG + EMBEDDINGS_UPSTREAM
 
 
 @pytest.fixture
 async def proxy(tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer) -> AsyncIterator[httpx.AsyncClient]:
-    """A managed proxy that compacts after a few short turns, with retrieval on (the default)."""
+    """A managed proxy that compacts after a few short turns, with retrieval on (the default),
+    and no embeddings upstream: keyword search only."""
     async with make_proxy(tmp_path, upstreams(engine, worker), config=RETRIEVAL_CONFIG) as client:
+        yield client
+
+
+@pytest.fixture
+async def hybrid(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer, embeddings: FakeLlamaServer
+) -> AsyncIterator[httpx.AsyncClient]:
+    """As `proxy`, with the embeddings upstream, whose fake ties the relay words together."""
+    embeddings.meanings = RELAY_MEANING
+    async with make_proxy(tmp_path, upstreams(engine, worker, embeddings), config=HYBRID_CONFIG) as client:
         yield client
 
 
@@ -68,6 +87,12 @@ def added_to(message: dict[str, Any], asked: dict[str, Any]) -> str:
     content = message["content"]
     assert isinstance(content, str) and content.startswith(asked["content"])
     return content[len(asked["content"]):]
+
+
+def retrieval_log(caplog: pytest.LogCaptureFixture) -> str:
+    """The one line this turn's retrieval logged."""
+    [line] = [r.getMessage() for r in caplog.records if r.name == "localllmax.retrieval"]
+    return line
 
 
 async def test_after_compaction_a_question_brings_back_the_out_of_view_message_it_matches(
@@ -275,9 +300,158 @@ async def test_each_retrieval_logs_its_query_hits_tokens_added_and_time(
 
     conversation = conversation_of(await send(proxy, None, [*history, ASK_RELAY]))
 
-    lines = [r.getMessage() for r in caplog.records if r.name == "localllmax.retrieval"]
-    assert len(lines) == 1
-    assert conversation in lines[0]
-    assert repr(ASK_RELAY["content"]) in lines[0]
-    assert "3 snippets" in lines[0]
-    assert "tokens added" in lines[0] and " ms" in lines[0]
+    line = retrieval_log(caplog)
+    assert conversation in line
+    assert repr(ASK_RELAY["content"]) in line
+    assert "3 snippets" in line
+    assert "tokens added" in line and " ms" in line
+
+
+async def test_a_question_close_in_meaning_brings_back_a_message_it_shares_no_word_with(
+    hybrid: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    history = await compacted(hybrid, engine, worker)
+    engine.reply_json(completion("Port 8443.", "Found it."))
+
+    await send(hybrid, None, [*history, ASK_FORWARDER])
+
+    assert RELAY_ANSWER in added_to(engine.requests[-1]["messages"][-1], ASK_FORWARDER)
+
+
+async def test_the_query_is_embedded_as_a_search_query(
+    hybrid: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer, embeddings: FakeLlamaServer
+) -> None:
+    history = await compacted(hybrid, engine, worker)
+    engine.reply_json(completion("Port 8443.", "Found it."))
+
+    await send(hybrid, None, [*history, ASK_FORWARDER])
+
+    assert f"search_query: {ASK_FORWARDER['content']}" in embeddings.embedded_inputs
+
+
+async def test_a_slow_embeddings_upstream_leaves_retrieval_to_keywords_and_says_so(
+    tmp_path: Path,
+    engine: FakeLlamaServer,
+    worker: FakeLlamaServer,
+    embeddings: FakeLlamaServer,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    impatient = RETRIEVAL_CONFIG + "query_embedding_timeout_seconds = 0.05\n" + EMBEDDINGS_UPSTREAM
+    async with make_proxy(tmp_path, upstreams(engine, worker, embeddings), config=impatient) as proxy:
+        history = await compacted(proxy, engine, worker)
+        embeddings.embeddings_delay = 0.5
+        engine.reply_json(completion("Port 8443.", "Found it."))
+        caplog.set_level(logging.INFO, logger="localllmax.retrieval")
+
+        response = await send(proxy, None, [*history, ASK_RELAY])
+        embeddings.embeddings_delay = 0.0
+
+    assert response.status_code == 200
+    assert RELAY_ANSWER in added_to(engine.requests[-1]["messages"][-1], ASK_RELAY)
+    assert "none by meaning (the embeddings upstream took longer than 50 ms)" in retrieval_log(caplog)
+
+
+async def test_a_down_embeddings_upstream_leaves_retrieval_to_keywords_and_says_so(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Configured, but nothing answers there.
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=HYBRID_CONFIG) as proxy:
+        history = await compacted(proxy, engine, worker)
+        engine.reply_json(completion("Port 8443.", "Found it."))
+        caplog.set_level(logging.INFO, logger="localllmax.retrieval")
+
+        response = await send(proxy, None, [*history, ASK_RELAY])
+
+    assert response.status_code == 200
+    assert RELAY_ANSWER in added_to(engine.requests[-1]["messages"][-1], ASK_RELAY)
+    assert "none by meaning (the embeddings upstream at http://embeddings.fake is unavailable" in retrieval_log(caplog)
+
+
+@pytest.mark.parametrize(("floor", "brought_back"), [(0.6, True), (0.8, False)])
+async def test_a_hit_less_similar_to_the_question_than_the_relevance_floor_is_not_added(
+    tmp_path: Path,
+    engine: FakeLlamaServer,
+    worker: FakeLlamaServer,
+    embeddings: FakeLlamaServer,
+    floor: float,
+    brought_back: bool,
+) -> None:
+    # The question is half about the relay: its embedding's similarity to the relay messages' is 0.71.
+    embeddings.meanings = {**RELAY_MEANING, "bind": 1}
+    config = RETRIEVAL_CONFIG + f"retrieval_relevance_floor = {floor}\n" + EMBEDDINGS_UPSTREAM
+    async with make_proxy(tmp_path, upstreams(engine, worker, embeddings), config=config) as proxy:
+        history = await compacted(proxy, engine, worker)
+        engine.reply_json(completion("Port 8443.", "Found it."))
+
+        await send(proxy, None, [*history, ASK_FORWARDER])
+
+    assert (RELAY_ANSWER in added_to(engine.requests[-1]["messages"][-1], ASK_FORWARDER)) is brought_back
+
+
+async def test_a_question_about_nothing_earlier_adds_no_block_even_where_its_words_match(
+    hybrid: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    history = await compacted(hybrid, engine, worker)
+    # "the" is in every turn, but by meaning the question is far from all of them.
+    unrelated = user("Is the weather nice today?")
+    engine.reply_json(completion("Probably.", "No idea."))
+
+    await send(hybrid, None, [*history, unrelated])
+
+    assert engine.requests[-1]["messages"][-1] == unrelated
+
+
+async def test_without_sqlite_vec_a_question_close_in_meaning_is_matched_against_the_stored_embeddings(
+    tmp_path: Path,
+    engine: FakeLlamaServer,
+    worker: FakeLlamaServer,
+    embeddings: FakeLlamaServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "sqlite_vec", None)
+    embeddings.meanings = RELAY_MEANING
+    async with make_proxy(tmp_path, upstreams(engine, worker, embeddings), config=HYBRID_CONFIG) as proxy:
+        history = await compacted(proxy, engine, worker)
+        engine.reply_json(completion("Port 8443.", "Found it."))
+
+        await send(proxy, None, [*history, ASK_FORWARDER])
+
+    assert RELAY_ANSWER in added_to(engine.requests[-1]["messages"][-1], ASK_FORWARDER)
+
+
+async def test_a_message_not_yet_embedded_can_still_be_found_by_keyword(
+    hybrid: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer, embeddings: FakeLlamaServer
+) -> None:
+    # The embeddings upstream fails the relay answer, so it stays unembedded.
+    embeddings.refused_text = "8443"
+    history = await compacted(hybrid, engine, worker)
+    engine.reply_json(completion("Port 8443.", "Found it."))
+
+    await send(hybrid, None, [*history, ASK_RELAY])
+
+    assert RELAY_ANSWER in added_to(engine.requests[-1]["messages"][-1], ASK_RELAY)
+
+
+@pytest.mark.parametrize(
+    ("asked", "logged"),
+    [
+        # Both relay messages match by their words and by their meaning; nothing else clears the floor.
+        (ASK_RELAY, "rankings: by words 2 hits, by meaning 2 hits; 2 snippets (2 found by words, 2 by meaning)"),
+        (ASK_FORWARDER, "rankings: by words 0 hits, by meaning 2 hits; 2 snippets (0 found by words, 2 by meaning)"),
+    ],
+)
+async def test_the_retrieval_log_line_shows_which_rankings_found_the_snippets(
+    hybrid: httpx.AsyncClient,
+    engine: FakeLlamaServer,
+    worker: FakeLlamaServer,
+    caplog: pytest.LogCaptureFixture,
+    asked: dict[str, Any],
+    logged: str,
+) -> None:
+    history = await compacted(hybrid, engine, worker)
+    engine.reply_json(completion("Port 8443.", "Found it."))
+    caplog.set_level(logging.INFO, logger="localllmax.retrieval")
+
+    await send(hybrid, None, [*history, asked])
+
+    assert logged in retrieval_log(caplog)

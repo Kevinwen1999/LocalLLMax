@@ -48,7 +48,8 @@ cache_type_v = "q8_0"
 flash_attn = "on"
 cache_ram_mib = 2048
 
-# Embeddings on the RTX 3070: every transcript message is embedded for retrieval (v2).
+# Embeddings on the RTX 3070: every transcript message, and each question retrieval searches
+# with, is embedded for retrieval.
 [upstream.embeddings]
 url = "http://127.0.0.1:9933"
 
@@ -81,9 +82,14 @@ summary_budget_words = 600
 core_memory_max_facts = 25
 core_memory_target_facts = 20
 worker_max_tokens = 4096
-# The upstream that embeds every transcript message after the reply, for retrieval in v2.
-# Optional: without it, messages are only full-text indexed.
+# The upstream that embeds every transcript message after the reply, and retrieval's
+# questions. Optional: without it, messages are only full-text indexed, and retrieval matches
+# words only.
 embedding_upstream = "embeddings"
+# Retrieval drops a hit less similar to the question than this (cosine similarity), and waits
+# this long for the question's embedding before matching words only.
+retrieval_relevance_floor = 0.5
+query_embedding_timeout_seconds = 0.5
 
 # Thinking levels: reasoning budget in tokens ("off" disables thinking). A harness picks a
 # level with `reasoning_effort` (none/minimal -> off, low, medium, high/xhigh -> high).
