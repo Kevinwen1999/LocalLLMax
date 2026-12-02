@@ -82,28 +82,37 @@ def test_answer_room_settings_out_of_range_are_refused(tmp_path: Path, setting: 
         load_config(config_file)
 
 
-def test_retrieval_s_relevance_floor_and_query_embedding_timeout_have_defaults(tmp_path: Path) -> None:
+RETRIEVAL_SETTINGS = (
+    "retrieval_relevance_floor",
+    "query_embedding_timeout_seconds",
+    "retrieval_allowance_tokens",
+    "snippet_clip_chars",
+    "short_query_chars",
+)
+
+
+def test_retrieval_settings_have_defaults(tmp_path: Path) -> None:
     config_file = tmp_path / "localllmax.toml"
     config_file.write_text(BASE_CONFIG + managed_profiles())
 
     managed = load_config(config_file).managed
 
-    assert managed.retrieval_relevance_floor == 0.5
-    assert managed.query_embedding_timeout_seconds == 0.5
+    assert [getattr(managed, name) for name in RETRIEVAL_SETTINGS] == [0.5, 0.5, 1000, 1200, 200]
 
 
-def test_retrieval_s_relevance_floor_and_query_embedding_timeout_can_be_set(tmp_path: Path) -> None:
+def test_retrieval_settings_can_be_set(tmp_path: Path) -> None:
+    values = [0.35, 1.5, 600, 800, 120]
     config_file = tmp_path / "localllmax.toml"
     config_file.write_text(
         BASE_CONFIG
         + managed_profiles()
-        + "[managed]\nretrieval_relevance_floor = 0.35\nquery_embedding_timeout_seconds = 1.5\n"
+        + "[managed]\n"
+        + "".join(f"{name} = {value}\n" for name, value in zip(RETRIEVAL_SETTINGS, values))
     )
 
     managed = load_config(config_file).managed
 
-    assert managed.retrieval_relevance_floor == 0.35
-    assert managed.query_embedding_timeout_seconds == 1.5
+    assert [getattr(managed, name) for name in RETRIEVAL_SETTINGS] == values
 
 
 @pytest.mark.parametrize(
@@ -111,6 +120,10 @@ def test_retrieval_s_relevance_floor_and_query_embedding_timeout_can_be_set(tmp_
     [
         ("retrieval_relevance_floor = 1.5", "a cosine similarity, from -1 to 1"),
         ("query_embedding_timeout_seconds = 0", "must be above 0"),
+        ("retrieval_allowance_tokens = 0", "must be above 0"),
+        ("snippet_clip_chars = 0", "must be above 0"),
+        ("short_query_chars = -1", "can't be below 0"),
+        ("retrieval_allowance_tokens = 200", r"snippet_clip_chars \(1200, about 300 tokens\) must fit"),
     ],
 )
 def test_out_of_range_retrieval_settings_are_refused(tmp_path: Path, setting: str, message: str) -> None:

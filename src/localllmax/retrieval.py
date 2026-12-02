@@ -4,14 +4,20 @@ it. They reach the model as retrieved snippets, in one delimited block after the
 text (ADR 0002), and stay there on every later turn until compaction folds that message away
 (ADR 0006).
 
-The search is hybrid, with two rankings. By words: any of the query's words in the full-text
+The query is the user message, followed by the text of the model's reply before it when the
+message is short ("yes, do that"). A message that a snippet still in view brought back is not searched
+again. The search is hybrid, with two rankings. By words: any of the query's words in the full-text
 index, ranked by BM25. By meaning: the query's embedding, made as a search query, compared with
 the out-of-view messages' embeddings. Reciprocal rank fusion merges the two. A hit whose
 embedding is less similar to the query's than the relevance floor is dropped from both, so a
 query about nothing earlier adds nothing; a hit not yet embedded can't be judged, and keeps its
 place by words. Without the query's embedding (the embeddings upstream is down, slow or not
-configured), the search is by words alone. A handful of the best hits, each cut to a fixed
-length, make the block.
+configured), the search is by words alone.
+
+Each hit becomes a snippet: what its message said, or its thinking if only that matched the
+query's words, clipped to a window around where the query's words fall, and labelled with its
+role and how many turns ago it was. The snippets go into the block best first, until the next
+won't fit the token allowance.
 """
 
 from __future__ import annotations
@@ -21,18 +27,16 @@ import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any, NamedTuple
 
 from localllmax.config import ManagedSettings
 from localllmax.embedding import Embedder, QueryNotEmbedded
-from localllmax.managed import ManagedTurn
+from localllmax.managed import ManagedTurn, RetrievalRequest
 from localllmax.store import Addition, Corpus, Store
-from localllmax.text import searchable_text
+from localllmax.text import estimated_tokens, searchable_text
 
 log = logging.getLogger("localllmax.retrieval")
 
-# The most snippets one turn gets, and the most characters of each (about 300 tokens).
-MAX_SNIPPETS = 3
-MAX_SNIPPET_CHARS = 1200
 # How many of each ranking's best hits are fused.
 RANKED_HITS = 10
 # Reciprocal rank fusion's constant: a hit's score is the sum over rankings of 1 / (RRF_K + rank).
@@ -42,8 +46,6 @@ MAX_QUERY_WORDS = 64
 # The block's delimiters and the line that tells the model what it holds.
 BLOCK_TAG = "from_earlier_in_this_conversation"
 BLOCK_INTRO = "Passages from earlier in this conversation, no longer in view, found by searching for the message above."
-# Characters per token, to size the log line without asking the engine.
-CHARS_PER_TOKEN = 4
 # The log line shows a query up to this long.
 LOGGED_QUERY_CHARS = 200
 
@@ -70,7 +72,7 @@ class Retrieval:
     query: Query
     hits_by_words: int
     hits_by_meaning: int
-    snippets: tuple[str, ...]
+    snippets: tuple[Snippet, ...]
     snippets_by_words: int
     snippets_by_meaning: int
     seconds: float
@@ -80,8 +82,33 @@ class Retrieval:
         """The block to add after the user's text, if anything was found."""
         if not self.snippets:
             return None
-        passages = "\n\n".join(f"<passage>\n{snippet}\n</passage>" for snippet in self.snippets)
-        return Addition(f"<{BLOCK_TAG}>\n{BLOCK_INTRO}\n\n{passages}\n</{BLOCK_TAG}>", self.query.text)
+        passages = "\n\n".join(snippet.passage() for snippet in self.snippets)
+        return Addition(
+            f"<{BLOCK_TAG}>\n{BLOCK_INTRO}\n\n{passages}\n</{BLOCK_TAG}>",
+            self.query.text,
+            tuple(snippet.seq for snippet in self.snippets),
+        )
+
+
+class Snippet(NamedTuple):
+    """One retrieved snippet: from the message at position `seq`, whose role it was, how many
+    turns before this one, whether it is that message's thinking rather than what it said
+    (labelled as reasoning for the model), and its text."""
+
+    seq: int
+    role: str
+    turns_ago: int
+    thinking: bool
+    text: str
+
+    def passage(self) -> str:
+        """The snippet as the model sees it, labelled."""
+        kind = ' kind="reasoning"' if self.thinking else ""
+        return f'<passage role="{self.role}"{kind} turns_ago="{self.turns_ago}">\n{self.text}\n</passage>'
+
+    @property
+    def tokens(self) -> int:
+        return estimated_tokens(self.passage())
 
 
 class Retriever:
@@ -95,15 +122,17 @@ class Retriever:
         conversation is out of view). An earlier search for the same message, made before the
         turn was planned again, is used as far as it still holds: all of it if nothing was
         recorded or compacted since, its query's embedding otherwise."""
-        if turn.corpus is None:
+        request = turn.retrieval_request
+        if request is None:
             return None
-        if earlier is not None and earlier.corpus == turn.corpus and earlier.query.text == turn.query:
+        text = request.query(self._settings.short_query_chars)
+        if earlier is not None and earlier.corpus == request.corpus and earlier.query.text == text:
             return earlier
-        if earlier is not None and earlier.query.text == turn.query:
+        if earlier is not None and earlier.query.text == text:
             query = earlier.query
         else:
-            query = await self._query(turn.query)
-        return self._search(turn.corpus, query)
+            query = await self._query(text)
+        return self._search(request, query)
 
     async def _query(self, text: str) -> Query:
         started = time.perf_counter()
@@ -115,11 +144,13 @@ class Retriever:
             return Query(text, None, str(exc), time.perf_counter() - started)
         return Query(text, tuple(embedding), "", time.perf_counter() - started)
 
-    def _search(self, corpus: Corpus, query: Query) -> Retrieval:
+    def _search(self, request: RetrievalRequest, query: Query) -> Retrieval:
         started = time.perf_counter()
+        corpus = request.corpus
         floor = self._settings.retrieval_relevance_floor
         similarity = self._store.similarities(corpus, query.embedding) if query.embedding is not None else {}
-        keywords = keyword_query(query.text)
+        words = query_words(query.text)
+        keywords = " OR ".join(f'"{word}"' for word in words)
         by_words = [
             seq
             for seq in (self._store.search_corpus(corpus, keywords, limit=RANKED_HITS) if keywords else [])
@@ -130,17 +161,27 @@ class Retriever:
         by_meaning = by_meaning[:RANKED_HITS]
         fused = fuse([by_words, by_meaning])
         messages = self._store.messages_at(corpus.conversation_id, fused)
-        # A hit that matched only its thinking has nothing said to show.
-        chosen = [(seq, text) for seq in fused if (text := _clipped(searchable_text(messages[seq]).content))]
-        chosen = chosen[:MAX_SNIPPETS]
+        # Best first, until the next one won't fit the allowance.
+        chosen: list[Snippet] = []
+        room = self._settings.retrieval_allowance_tokens
+        for seq in fused:
+            snippet = _snippet(
+                seq, messages[seq], set(words), request.turns_ago(seq), self._settings.snippet_clip_chars
+            )
+            if snippet is None:
+                continue
+            if snippet.tokens > room:
+                break
+            chosen.append(snippet)
+            room -= snippet.tokens
         return Retrieval(
             corpus,
             query,
             hits_by_words=len(by_words),
             hits_by_meaning=len(by_meaning),
-            snippets=tuple(text for _, text in chosen),
-            snippets_by_words=sum(seq in by_words for seq, _ in chosen),
-            snippets_by_meaning=sum(seq in by_meaning for seq, _ in chosen),
+            snippets=tuple(chosen),
+            snippets_by_words=sum(snippet.seq in by_words for snippet in chosen),
+            snippets_by_meaning=sum(snippet.seq in by_meaning for snippet in chosen),
             seconds=query.seconds + time.perf_counter() - started,
         )
 
@@ -155,10 +196,51 @@ def fuse(rankings: Sequence[Sequence[int]]) -> list[int]:
     return sorted(scores, key=scores.__getitem__, reverse=True)
 
 
-def keyword_query(text: str) -> str:
-    """An FTS5 query matching any of the text's words; empty if it has none."""
-    words = list(dict.fromkeys(word.lower() for word in re.findall(r"\w+", text)))[:MAX_QUERY_WORDS]
-    return " OR ".join(f'"{word}"' for word in words)
+def query_words(text: str) -> list[str]:
+    """The distinct words a query is searched for, lowercased, in order."""
+    return list(dict.fromkeys(_words(text)))[:MAX_QUERY_WORDS]
+
+
+def _words_at(text: str) -> list[tuple[int, str]]:
+    """Each word of the text, lowercased, with where it starts."""
+    return [(match.start(), match.group().lower()) for match in re.finditer(r"\w+", text)]
+
+
+def _words(text: str) -> list[str]:
+    return [word for _, word in _words_at(text)]
+
+
+def _snippet(seq: int, message: dict[str, Any], words: set[str], turns_ago: int, window: int) -> Snippet | None:
+    """The snippet for a hit: what the message said, or its thinking when only that matched
+    the query's words, clipped to `window` characters; None if there is nothing to show."""
+    said, thinking = searchable_text(message)
+    from_thinking = not words.intersection(_words(said)) and bool(words.intersection(_words(thinking)))
+    text = clip(thinking if from_thinking else said, words, window)
+    return Snippet(seq, message.get("role", ""), turns_ago, from_thinking, text) if text else None
+
+
+def clip(text: str, words: set[str], window: int) -> str:
+    """At most `window` characters of the text (plus an ellipsis at each cut end): where the
+    most distinct query words fall, or the start if none do. Cuts fall between words where
+    there is a space near them."""
+    text = text.strip()
+    if len(text) <= window:
+        return text
+    matches = [(at, word) for at, word in _words_at(text) if word in words]
+    start, best = 0, 0
+    for anchor, _ in matches:
+        # A little of what led up to the match comes along.
+        candidate = min(max(0, anchor - window // 5), len(text) - window)
+        found = len({word for at, word in matches if candidate <= at < candidate + window})
+        if found > best:
+            start, best = candidate, found
+    end = start + window
+    slack = window // 4
+    if start > 0 and (space := re.search(r"\s", text[start : start + slack])):
+        start += space.end()
+    if end < len(text) and (spaces := list(re.finditer(r"\s", text[end - slack : end]))):
+        end = end - slack + spaces[-1].start()
+    return f"{'…' if start > 0 else ''}{text[start:end].strip()}{'…' if end < len(text) else ''}"
 
 
 def log_retrieval(conversation_id: str, retrieval: Retrieval) -> None:
@@ -178,14 +260,9 @@ def log_retrieval(conversation_id: str, retrieval: Retrieval) -> None:
         len(retrieval.snippets),
         retrieval.snippets_by_words,
         retrieval.snippets_by_meaning,
-        len(added.text) // CHARS_PER_TOKEN if added else 0,
+        estimated_tokens(added.text) if added else 0,
         retrieval.seconds * 1000,
     )
-
-
-def _clipped(text: str) -> str:
-    text = text.strip()
-    return text if len(text) <= MAX_SNIPPET_CHARS else f"{text[:MAX_SNIPPET_CHARS].rstrip()}…"
 
 
 def _shortened(query: str) -> str:

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, get_args
 
+from localllmax.text import tokens_in_chars
+
 # Qwen3.8 model card sampler settings, one set for thinking on and one for thinking level
 # "off". `min_p` is explicit because llama.cpp defaults it to 0.05.
 QWEN_THINKING_SAMPLING: dict[str, float | int] = {
@@ -117,6 +119,15 @@ class ManagedSettings:
     retrieval_relevance_floor: float = 0.5
     # How long retrieval waits for its query's embedding before searching by keywords only.
     query_embedding_timeout_seconds: float = 0.5
+    # The most of the snippets one turn gets, in tokens (estimated from characters): they are
+    # added best first until the next won't fit.
+    retrieval_allowance_tokens: int = 1000
+    # A snippet is its message clipped to this many characters (about 300 tokens), around the
+    # part that best matches the query's words.
+    snippet_clip_chars: int = 1200
+    # A user message shorter than this many characters is searched together with the text of
+    # the model's reply before it, so "yes, do that" finds what was being discussed.
+    short_query_chars: int = 200
 
 
 @dataclass(frozen=True)
@@ -249,6 +260,18 @@ def _parse_managed(
         raise ValueError("managed.retrieval_relevance_floor is a cosine similarity, from -1 to 1")
     if managed.query_embedding_timeout_seconds <= 0:
         raise ValueError("managed.query_embedding_timeout_seconds must be above 0")
+    if managed.retrieval_allowance_tokens <= 0:
+        raise ValueError("managed.retrieval_allowance_tokens must be above 0")
+    if managed.snippet_clip_chars <= 0:
+        raise ValueError("managed.snippet_clip_chars must be above 0")
+    if (clip_tokens := tokens_in_chars(managed.snippet_clip_chars)) > managed.retrieval_allowance_tokens:
+        # The best hit from a long message would never fit, and retrieval would add nothing.
+        raise ValueError(
+            f"managed.snippet_clip_chars ({managed.snippet_clip_chars}, about {clip_tokens} tokens) must fit in"
+            f" managed.retrieval_allowance_tokens ({managed.retrieval_allowance_tokens})"
+        )
+    if managed.short_query_chars < 0:
+        raise ValueError("managed.short_query_chars can't be below 0")
     if any(p.kind == "managed" for p in profiles.values()) and managed.compaction_upstream not in upstreams:
         raise ValueError(
             f"managed profiles need the compaction upstream {managed.compaction_upstream!r}; "

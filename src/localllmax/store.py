@@ -74,13 +74,15 @@ CREATE TABLE IF NOT EXISTS message_keys (
 -- The full-text index over every transcript message, for retrieval.
 CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5(content, thinking);
 -- What the proxy added to a transcript message in the model's view (ADR 0006): the retrieved
--- snippets after a user message's text, exactly as the model saw them, and the query that
--- found them. Kept beside the message, so the transcript stays what was said.
+-- snippets after a user message's text, exactly as the model saw them, the query that found
+-- them, and the positions (a JSON list) of the messages they came from. Kept beside the
+-- message, so the transcript stays what was said.
 CREATE TABLE IF NOT EXISTS additions (
     conversation_id TEXT NOT NULL,
     seq INTEGER NOT NULL,
     text TEXT NOT NULL,
     query TEXT NOT NULL,
+    sources TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (conversation_id, seq),
     FOREIGN KEY (conversation_id, seq) REFERENCES transcript (conversation_id, seq)
 );
@@ -108,15 +110,18 @@ _ADDED_COLUMNS = {
     },
     "transcript": {"prefix_hash": "TEXT", "embedding": "BLOB"},
     "snapshots": {"core_memory": "TEXT NOT NULL DEFAULT '[]'"},
+    "additions": {"sources": "TEXT NOT NULL DEFAULT '[]'"},
 }
 
 
 class Addition(NamedTuple):
     """What the proxy added to a message in the model's view: `text` goes after the message's
-    own text; `query` is what found it."""
+    own text; `query` is what found it; `sources` are the positions of the messages it brought
+    back (in the conversation searched)."""
 
     text: str
     query: str
+    sources: tuple[int, ...] = ()
 
 
 class TranscriptRow(NamedTuple):
@@ -186,7 +191,8 @@ class StoredMessage(NamedTuple):
 class Corpus:
     """What retrieval may bring back for a turn: the messages of `conversation_id` at positions
     in `among`, which compaction has taken out of the model's view, except those in
-    `excluding` (a request pinned in view)."""
+    `excluding`: a request pinned in view, and the messages that snippets still in view
+    brought back."""
 
     conversation_id: str
     among: range
@@ -383,9 +389,9 @@ class Store:
     def additions(self, conversation_id: str) -> dict[int, Addition]:
         """What the proxy added to the conversation's messages, by position."""
         rows = self._db.execute(
-            "SELECT seq, text, query FROM additions WHERE conversation_id = ?", (conversation_id,)
+            "SELECT seq, text, query, sources FROM additions WHERE conversation_id = ?", (conversation_id,)
         )
-        return {seq: Addition(text, query) for seq, text, query in rows}
+        return {seq: Addition(text, query, tuple(json.loads(sources))) for seq, text, query, sources in rows}
 
     def unembedded(self, *, limit: int, after: MessageRef | None = None) -> list[StoredMessage]:
         """Up to `limit` transcript messages that have no embedding yet, in conversation and
@@ -528,9 +534,9 @@ class Store:
                 ],
             )
             self._db.executemany(
-                "INSERT INTO additions (conversation_id, seq, text, query) VALUES (?, ?, ?, ?)",
+                "INSERT INTO additions (conversation_id, seq, text, query, sources) VALUES (?, ?, ?, ?, ?)",
                 [
-                    (conversation_id, start + i, row.addition.text, row.addition.query)
+                    (conversation_id, start + i, row.addition.text, row.addition.query, json.dumps(row.addition.sources))
                     for i, row in enumerate(rows)
                     if row.addition is not None
                 ],

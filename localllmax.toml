@@ -90,6 +90,12 @@ embedding_upstream = "embeddings"
 # this long for the question's embedding before matching words only.
 retrieval_relevance_floor = 0.5
 query_embedding_timeout_seconds = 0.5
+# Snippets per turn, in tokens (sized at four characters a token); each snippet's clip, in
+# characters; and below how many characters a user message is searched together with the
+# model's reply before it.
+retrieval_allowance_tokens = 1000
+snippet_clip_chars = 1200
+short_query_chars = 200
 
 # Thinking levels: reasoning budget in tokens ("off" disables thinking). A harness picks a
 # level with `reasoning_effort` (none/minimal -> off, low, medium, high/xhigh -> high).

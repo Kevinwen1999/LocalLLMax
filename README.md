@@ -175,8 +175,18 @@ cosine similarity to the question's is below `[managed] retrieval_relevance_floo
 default) is dropped, so a question about nothing earlier adds nothing; a message not yet
 embedded can still be found by its words. If the question's embedding takes longer than
 `[managed] query_embedding_timeout_seconds` (0.5 by default), or the embeddings upstream is
-down or not configured, the search is by words alone and the turn goes ahead. The best few
-matches, each cut to 1,200 characters, are added after the user's
+down or not configured, the search is by words alone and the turn goes ahead. A user message
+shorter than `[managed] short_query_chars` (200 by default) is searched together with the text
+of the model's reply before it, so "yes, do that" still finds what was being discussed. A
+message that a snippet still in view already brought back isn't brought back again.
+
+Each match becomes a snippet: its message clipped to `[managed] snippet_clip_chars` (1,200 by
+default) around the part where the query's words fall, or, when only the message's thinking
+matched, a clip of that thinking. Each is labelled with its role and how many turns ago it
+was, as `<passage role="assistant" turns_ago="4">`, with `kind="reasoning"` for thinking. The
+snippets are added best first until the next won't fit `[managed] retrieval_allowance_tokens`
+(1,000 by default, sized at four characters a token; a clip must fit in it, or the config is
+refused), after the user's
 text in one `<from_earlier_in_this_conversation>` block. Only the model sees the block: the
 harness's messages and the transcript are unchanged. The block is stored beside its message,
 and every later prompt carries it, byte for byte, so the cache still holds, even after a
