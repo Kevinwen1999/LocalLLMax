@@ -89,7 +89,7 @@ How similar in meaning a hit must be to the query for retrieval to keep it. A hi
 _Avoid_: threshold, cutoff, minimum score
 
 **Addition**:
-Something the proxy, not the harness or the model, put beside a message in the model's view: retrieved snippets, and hidden lookup calls and results. It is stored beside its message, never in the transcript, and sent unchanged on every later turn until compaction folds that message away; compaction never folds the addition itself. A branch's copy of the message carries it too.
+Something the proxy, not the harness or the model, put beside a message in the model's view: retrieved snippets, and hidden lookup calls and results. It is stored beside its message, never in the transcript, and sent unchanged on every later turn until compaction folds that message away; compaction never folds the addition itself. A branch's copy of the message carries it too. After a streamed reply's lookup rounds, the transcript holds every round's text, as the harness heard it, and the addition holds the last round's message as the model gave it, which the model's view shows in its place.
 _Avoid_: injection, augmentation
 
 **Lookup tool**:

@@ -118,7 +118,7 @@ class ManagedTurn:
         # harness never got a whole reply, so it resends the turn.
         if not self._streamed.finished:
             return False
-        return self._record(self._streamed.message())
+        return self.record_reply(self._streamed.message())
 
     def record_whole(self, payload: dict[str, Any], *, addition: Addition | None = None) -> bool:
         """Record a non-streamed reply, with what the proxy added before it (hidden lookup
@@ -126,9 +126,11 @@ class ManagedTurn:
         message = first_choice(payload).get("message")
         if not isinstance(message, dict):
             return False
-        return self._record(message, addition)
+        return self.record_reply(message, addition=addition)
 
-    def _record(self, reply: dict[str, Any], addition: Addition | None = None) -> bool:
+    def record_reply(self, reply: dict[str, Any], *, addition: Addition | None = None) -> bool:
+        """Record the turn with its reply, and what the proxy added before the reply (lookup
+        rounds); True if the turn was recorded."""
         # The conversation the turn builds on was deleted while it generated. Recording would
         # bring it back holding only this turn (or, for a branch, fail on its missing parent);
         # the harness's next turn starts a new conversation from its whole history instead.
@@ -300,9 +302,11 @@ def model_view(
         if addition is None:
             in_view.append(stored[i])
             continue
-        # Hidden lookup rounds came before the reply they led to; snippets follow a message's text.
+        # Hidden lookup rounds came before the reply they led to, which the model saw as it gave
+        # it (`seen`, when that isn't the transcript's); snippets follow a message's text.
         in_view += addition.rounds
-        in_view.append(with_addition(stored[i], addition.text) if addition.text else stored[i])
+        message = addition.seen if addition.seen is not None else stored[i]
+        in_view.append(with_addition(message, addition.text) if addition.text else message)
     core_memory = "\n".join(f"- {fact}" for fact in view.core_memory)
     blocks = [
         f"{header}\n\n{text.strip()}"

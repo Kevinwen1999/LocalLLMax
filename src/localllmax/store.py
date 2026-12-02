@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS additions (
     snippets TEXT NOT NULL DEFAULT '[]',
     rounds TEXT NOT NULL DEFAULT '[]',
     lookups TEXT NOT NULL DEFAULT '[]',
+    seen TEXT NOT NULL DEFAULT 'null',
     PRIMARY KEY (conversation_id, seq),
     FOREIGN KEY (conversation_id, seq) REFERENCES transcript (conversation_id, seq)
 );
@@ -105,7 +106,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS transcript_vec USING vec0(
 
 # An addition's columns after its key, in Addition's field order: read, written and copied to a
 # branch whole.
-_ADDITION_COLUMNS = "text, query, sources, snippets, rounds, lookups"
+_ADDITION_COLUMNS = "text, query, sources, snippets, rounds, lookups, seen"
 _ADDITION_PLACEHOLDERS = ", ".join("?" * (2 + len(_ADDITION_COLUMNS.split(", "))))
 
 # Columns added after the first release, for stores created before them. Older transcript rows
@@ -120,7 +121,10 @@ _ADDED_COLUMNS = {
     },
     "transcript": {"prefix_hash": "TEXT", "embedding": "BLOB"},
     "snapshots": {"core_memory": "TEXT NOT NULL DEFAULT '[]'"},
-    "additions": {column: "TEXT NOT NULL DEFAULT '[]'" for column in ("sources", "snippets", "rounds", "lookups")},
+    "additions": {
+        **{column: "TEXT NOT NULL DEFAULT '[]'" for column in ("sources", "snippets", "rounds", "lookups")},
+        "seen": "TEXT NOT NULL DEFAULT 'null'",
+    },
 }
 
 
@@ -179,6 +183,9 @@ class Addition(NamedTuple):
 
     Lookups: `rounds` go before the message, the hidden calls of the lookup tool and their
     results exactly as the model saw them; `lookups` each call's query, result and snippets.
+    `seen` is the reply as the model gave it after them, when that differs from the transcript's:
+    a streamed reply's earlier rounds' text reached the harness too, so the transcript holds
+    every round's, while the model's view holds each round's own.
 
     Either way, `sources` are the positions of the messages it brought back (in the conversation
     searched). They repeat the snippets' positions, but additions stored before snippets were
@@ -190,6 +197,7 @@ class Addition(NamedTuple):
     snippets: tuple[RetrievedSnippet, ...] = ()
     rounds: tuple[dict[str, Any], ...] = ()
     lookups: tuple[Lookup, ...] = ()
+    seen: dict[str, Any] | None = None
 
     @property
     def kind(self) -> str:
@@ -204,7 +212,7 @@ class Addition(NamedTuple):
     def as_json(self) -> dict[str, Any]:
         """As the admin API shows it."""
         if self.rounds:
-            return {"kind": self.kind, "rounds": list(self.rounds), "lookups": self.lookups_json()}
+            return {"kind": self.kind, "rounds": list(self.rounds), "lookups": self.lookups_json(), "seen": self.seen}
         return {"kind": self.kind, "query": self.query, "text": self.text, "snippets": self.snippets_json()}
 
 
@@ -488,8 +496,9 @@ class Store:
                 tuple(RetrievedSnippet.from_json(s) for s in json.loads(snippets)),
                 tuple(json.loads(rounds)),
                 tuple(Lookup.from_json(lookup) for lookup in json.loads(lookups)),
+                json.loads(seen),
             )
-            for seq, text, query, sources, snippets, rounds, lookups in rows
+            for seq, text, query, sources, snippets, rounds, lookups, seen in rows
         }
 
     def shared_additions(self, branch_of: BranchPoint) -> dict[int, Addition]:
@@ -656,6 +665,7 @@ class Store:
                         json.dumps(row.addition.snippets_json(), ensure_ascii=False),
                         json.dumps(row.addition.rounds, ensure_ascii=False),
                         json.dumps(row.addition.lookups_json(), ensure_ascii=False),
+                        json.dumps(row.addition.seen, ensure_ascii=False),
                     )
                     for i, row in enumerate(rows)
                     if row.addition is not None
