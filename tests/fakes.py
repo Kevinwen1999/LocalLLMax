@@ -197,6 +197,8 @@ class FakeLlamaServer:
     async def _generate(self, request: Request) -> Response:
         self.requests.append(await request.json())
         self.paths.append(request.url.path)
+        if (refusal := _continuation_refusal(self.requests[-1])) is not None:
+            return refusal
         if not self._replies:
             return JSONResponse({"error": {"message": "fake: no reply scripted"}}, status_code=500)
         reply = self._replies.pop(0)
@@ -227,6 +229,35 @@ class FakeLlamaServer:
                 yield sse(event)
             if done:
                 yield b"data: [DONE]\n\n"
+
+
+def _continuation_refusal(body: dict[str, Any]) -> Response | None:
+    """How llama-server b12835 treats a request that continues the final assistant message
+    (tools/server/server-common.cpp, common/chat.cpp), where a scripted reply can't stand in: a
+    400 for a request it refuses, and a 500 for one that would resume the message's thinking,
+    which no scripted reply models. None for any other request."""
+    messages = body.get("messages") or []
+    if not messages or messages[-1].get("role") != "assistant":
+        return None
+    mode = body.get("continue_final_message", True)
+    if "continue_final_message" in body and body.get("add_generation_prompt", True):
+        message = "Cannot set both add_generation_prompt and continue_final_message to true."
+        return JSONResponse({"error": {"code": 400, "message": message, "type": "invalid_request_error"}},
+                            status_code=400)
+    if len(messages) >= 2 and messages[-2].get("role") == "assistant":
+        message = "Cannot have 2 or more assistant messages at the end of the list."
+        return JSONResponse({"error": {"code": 400, "message": message, "type": "invalid_request_error"}},
+                            status_code=400)
+    last = messages[-1]
+    # Mode auto (`true`, or a trailing assistant message alone) picks the thinking for a message
+    # with thinking and no text.
+    resumes_thinking = mode == "reasoning_content" or (
+        mode is True and bool(last.get("reasoning_content")) and not last.get("content")
+    )
+    if resumes_thinking:
+        message = "fake: this request resumes the final message's thinking, which no scripted reply models"
+        return JSONResponse({"error": {"code": 500, "message": message}}, status_code=500)
+    return None
 
 
 def sse(event: dict[str, Any]) -> bytes:
