@@ -1,4 +1,6 @@
-"""The lookup tool (GLOSSARY.md, ADR 0007): from a managed conversation's first compaction on,
+"""The rounds of a managed reply: its lookups and its answer retry.
+
+The lookup tool (GLOSSARY.md, ADR 0007): from a managed conversation's first compaction on,
 the proxy offers the model a tool to search the part of the conversation that is out of view,
 and answers its calls itself, within the reply. When the model's message calls it, the proxy
 runs the search, puts the call and its result in the model's view, and generates again. Any
@@ -8,6 +10,12 @@ reply, with usage summed over every round, and never the tool, its calls or resu
 
 The lookup rounds are stored beside the reply they led to (an addition, ADR 0006), and put back
 before it on every later request, byte for byte.
+
+Every managed reply runs through here, with the tool offered or not, for its answer retry
+(ADR 0008): a message that thought, then ended with no text and no tool calls (an empty answer)
+is sent back once as the start of the model's next round, its thinking closed and nothing after
+it, and the model writes its answer there. The thinking and that answer make one message, which
+renders as the model generated it, so the retry adds nothing to store.
 """
 
 from __future__ import annotations
@@ -26,7 +34,7 @@ from localllmax.replies import first_choice
 from localllmax.retrieval import Retriever
 from localllmax.sse import SseDecoder
 from localllmax.store import Addition, Lookup
-from localllmax.text import estimated_tokens
+from localllmax.text import estimated_tokens, message_text
 
 log = logging.getLogger("localllmax.lookup")
 
@@ -66,8 +74,38 @@ def lookup_calls(message: dict[str, Any]) -> list[dict[str, Any]]:
     return [call for call in message.get("tool_calls") or [] if _name(call) == LOOKUP_TOOL_NAME]
 
 
+def says_nothing(message: dict[str, Any]) -> bool:
+    """The message has no text and no tool calls."""
+    return not message_text(message.get("content")).strip() and not message.get("tool_calls")
+
+
+def is_empty_answer(message: dict[str, Any], finish: str | None) -> bool:
+    """The model's message thought, then ended of its own accord without saying anything."""
+    return finish == "stop" and bool(message.get("reasoning_content")) and says_nothing(message)
+
+
+def prefill(empty: dict[str, Any]) -> dict[str, Any]:
+    """An empty answer as the start of the model's message for the engine to continue: its
+    thinking, closed, and nothing after it."""
+    return {"role": "assistant", "content": "", "reasoning_content": empty["reasoning_content"]}
+
+
+# What an answer retry's request adds to the round request: llama-server continues the trailing
+# assistant message after its thinking ("content"). Its own guess for a message with thinking
+# and no text would resume the thinking, and it refuses a continuation with a generation prompt.
+CONTINUE_AFTER_THINKING = {"add_generation_prompt": False, "continue_final_message": "content"}
+
+
+def continued(empty: dict[str, Any], continuation: dict[str, Any]) -> dict[str, Any]:
+    """The model's message as one: an empty answer's thinking, exactly as the retry sent it,
+    then what the retry wrote after it. The thinking was closed, so the retry adds none; a whole
+    reply from llama-server repeats the prefilled thinking, which is not taken twice."""
+    return {**continuation, "role": "assistant", "reasoning_content": empty["reasoning_content"]}
+
+
 class RoundFailed(Exception):
-    """The engine refused a later round of the reply; `response` is its answer, for the harness."""
+    """The engine refused a later lookup round of the reply; `response` is its answer, for the
+    harness. (A refused answer retry leaves the reply empty instead.)"""
 
     def __init__(self, response: httpx.Response) -> None:
         super().__init__(f"HTTP {response.status_code}")
@@ -83,15 +121,17 @@ class Ending(NamedTuple):
 
 
 class Lookups:
-    """The lookups of one reply: each round's hidden messages, what each call found, and the
-    usage of every round so far. `shown` are the out-of-view messages already in this turn's
-    view as snippets (retrieval's, on its user message); no lookup brings them back again.
-    `limits` keeps what the reply's output cap and reasoning budget have left for its rounds."""
+    """The rounds of one managed reply: each lookup round's hidden messages, what each call
+    found, whether the reply has had its answer retry, and the usage of every round so far.
+    `out_of_view` is what lookups search, None if the reply isn't offered the tool. `shown` are
+    the out-of-view messages already in this turn's view as snippets (retrieval's, on its user
+    message); no lookup brings them back again. `limits` keeps what the reply's output cap and
+    reasoning budget have left for its rounds."""
 
     def __init__(
         self,
         retriever: Retriever,
-        out_of_view: OutOfView,
+        out_of_view: OutOfView | None,
         limits: RoundLimits,
         *,
         limit: int,
@@ -110,6 +150,19 @@ class Lookups:
         self._counts: dict[str, dict[str, Any]] = {"usage": {}, "timings": {}}
         self._first_id: str | None = None
         self._calls = 0
+        self._retried = False
+        # The thinking of the empty answer the retry continues, counted against the reasoning
+        # budget already, until the round after the retry is counted.
+        self._counted_thinking: str | None = None
+
+    @property
+    def offers_tool(self) -> bool:
+        """The reply is offered the lookup tool."""
+        return self._out_of_view is not None
+
+    def lookup_calls(self, message: dict[str, Any]) -> list[dict[str, Any]]:
+        """The message's calls of the lookup tool, if the reply is offered it."""
+        return lookup_calls(message) if self.offers_tool else []
 
     async def run(
         self,
@@ -121,29 +174,104 @@ class Lookups:
         """The reply the harness gets, from the engine's first round (`payload`, for the request
         `body`): while the model's message calls lookup, answer it and `send` the next round's
         request, which sees the lookup rounds before it and asks for what the reply's output cap
-        and reasoning budget have left. The last round's reply, as one reply: the first round's
-        completion id, and token counts summed over every round. A round that ends the reply
-        (it used up the cap, or calls past the limit) ends it without its lookup calls. `observe`
-        sees every round's reply. Raises RoundFailed if the engine refuses a later round."""
+        and reasoning budget have left. An empty answer is continued once, the same way, and
+        stays empty if the engine can't continue it. The last round's reply, as one reply: the
+        first round's completion id, and token counts summed over every round. A round that ends
+        the reply (it used up the cap, or calls past the limit) ends it without its lookup calls.
+        `observe` sees every round's reply. Raises RoundFailed if the engine refuses a later
+        lookup round."""
         self.count_usage(payload)
         observe(payload)
         messages = body["messages"]
-        while lookup_calls(message := first_choice(payload).get("message") or {}):
-            if (ending := await self.end_of_round(message, generated_tokens(payload))) is not None:
-                payload = without_lookup_calls(payload, finish=ending.finish)
+        while True:
+            choice = first_choice(payload)
+            message = choice.get("message") or {}
+            retrying = None
+            if self.lookup_calls(message):
+                if (ending := await self.end_of_round(message, generated_tokens(payload))) is not None:
+                    payload = without_lookup_calls(payload, finish=ending.finish)
+                    break
+                messages = [*messages, *await self.answer(message)]
+                response = await send(self.round_request(body, messages))
+                if response.status_code != 200:
+                    raise RoundFailed(response)
+            elif await self.retries(message, choice.get("finish_reason"), generated_tokens(payload)):
+                retrying = message
+                try:
+                    response = await send(self.retry_request(body, messages, message))
+                except httpx.TransportError as exc:
+                    self.retry_failed(exc)
+                    break
+                if response.status_code != 200:
+                    self.retry_failed(response)
+                    break
+            else:
                 break
-            messages = [*messages, *await self.answer(message)]
-            response = await send(self.round_request(body, messages))
-            if response.status_code != 200:
-                raise RoundFailed(response)
             payload = response.json()
             self.count_usage(payload)
             observe(payload)
+            if retrying is not None:
+                choice = first_choice(payload)
+                whole = self.after_retry(retrying, choice.get("message") or {})
+                payload = {**payload, "choices": [{**choice, "message": whole}]}
         return self.as_one_reply(payload)
+
+    async def retries(self, message: dict[str, Any], finish: str | None, generated: int | None) -> bool:
+        """Whether to continue the model's message after its thinking: it is an empty answer,
+        the reply hasn't retried yet, and its output cap has room left. Counts the message
+        against the cap if so."""
+        if self._retried or not is_empty_answer(message, finish):
+            return False
+        await self._limits.spend(generated, message)
+        if self._limits.used_up:
+            return False
+        self._retried = True
+        self._counted_thinking = message["reasoning_content"]
+        log.info(
+            "empty answer in reply %s of conversation %s; answer retry: continuing it after its thinking",
+            self._first_id,
+            self._conversation_id,
+        )
+        return True
+
+    def retry_request(
+        self, body: dict[str, Any], messages: list[dict[str, Any]], empty: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The answer retry's request: the round request for the model's view `messages`, with
+        the empty answer after them for the engine to continue after its thinking."""
+        return {**self.round_request(body, [*messages, prefill(empty)]), **CONTINUE_AFTER_THINKING}
+
+    def after_retry(self, empty: dict[str, Any], continuation: dict[str, Any]) -> dict[str, Any]:
+        """The model's message after its answer retry, as one; logs a retry that is empty too."""
+        whole = continued(empty, continuation)
+        if says_nothing(whole):
+            log.warning(
+                "answer retry of reply %s in conversation %s is an empty answer too; the reply reaches the harness empty",
+                self._first_id,
+                self._conversation_id,
+            )
+        return whole
+
+    def retry_failed(self, cause: httpx.TransportError | httpx.Response) -> None:
+        """Log an answer retry the engine couldn't be reached for, or refused (`cause` is then
+        its answer, read)."""
+        reason = repr(cause) if isinstance(cause, httpx.TransportError) else (
+            f"HTTP {cause.status_code} {cause.content[:200].decode(errors='replace')}"
+        )
+        log.warning(
+            "answer retry of reply %s in conversation %s failed (%s); the reply reaches the harness empty",
+            self._first_id,
+            self._conversation_id,
+            reason,
+        )
 
     async def end_of_round(self, message: dict[str, Any], generated: int | None) -> Ending | None:
         """Count a round whose message called lookup against the reply's output cap and
         reasoning budget; how the reply ends with it, or None if the next round goes ahead."""
+        # The round after an answer retry is the retry's message, whose thinking is the empty
+        # answer's, already counted.
+        if self._counted_thinking is not None:
+            message, self._counted_thinking = {**message, "reasoning_content": ""}, None
         await self._limits.spend(generated, message)
         if self._limits.used_up:
             return Ending(CAP_REACHED)
@@ -190,7 +318,7 @@ class Lookups:
         """The hidden messages for one round: the model's message with only its lookup calls
         (its harness calls are dropped), then a result for each call."""
         started = time.perf_counter()
-        calls = lookup_calls(message)
+        calls = self.lookup_calls(message)
         hidden = [{**message, "tool_calls": calls}]
         logged = []
         for call in calls:
@@ -215,6 +343,8 @@ class Lookups:
         query = _query(call)
         if query is None:
             return NO_QUERY, "a call without a query"
+        # Only calls of an offered tool are answered (lookup_calls).
+        assert self._out_of_view is not None
         # Not what this turn's view already shows: retrieval's snippets and earlier lookups'.
         corpus = self._out_of_view.corpus
         unseen = corpus.excluding_also((*self._shown, *self._sources))
@@ -240,11 +370,13 @@ class Lookups:
 
 
 class LookupStream:
-    """A streamed reply that may look things up, relayed to the harness event by event as one
-    stream (ADR 0007). Thinking and text go out as they arrive; tool calls, the finish and the
-    usage are held until the model's message ends. If it called lookup, the lookup is answered
-    and the next round streamed on; otherwise the harness's calls go out whole, then one finish,
-    with usage summed over every round. Every event carries the first round's completion id.
+    """A streamed managed reply, relayed to the harness event by event as one stream across its
+    rounds (ADR 0007, 0008). Thinking and text go out as they arrive; the finish and the usage
+    are held until the model's message ends, and so are tool calls if the reply is offered the
+    lookup tool (they go out as they arrive if not). If the message called lookup, the lookup is
+    answered and the next round streamed on; if it is an empty answer, its answer retry is
+    streamed on; otherwise the harness's held calls go out whole, then one finish, with usage
+    summed over every round. Every event carries the first round's completion id.
 
     `first` is the engine's stream for the request `body`; `open_round` streams one more
     round's request (which sees the lookup rounds so far and asks for what the reply's output
@@ -280,8 +412,11 @@ class LookupStream:
 
     async def events(self) -> AsyncIterator[dict[str, Any] | str]:
         """What the harness gets: JSON events, then the literal "[DONE]" if the reply ended whole.
-        A stream that breaks off ends without it, as the engine's would; a later round the engine
-        refuses or can't be reached for ends with an error event."""
+        A stream that breaks off ends without it, as the engine's would; a later lookup round the
+        engine refuses or can't be reached for ends with an error event, and an answer retry it
+        refuses or can't be reached for ends the reply empty, as it was."""
+        # The empty answer the round now streaming continues, if it is an answer retry.
+        retrying: dict[str, Any] | None = None
         while True:
             streamed = StreamedMessage()
             held: list[dict[str, Any]] = []
@@ -308,11 +443,17 @@ class LookupStream:
             if not streamed.finished:
                 return
             message = streamed.message()
-            if not lookup_calls(message):
+            if retrying is not None:
+                message, retrying = self._lookups.after_retry(retrying, message), None
+            generated = next((n for event in reversed(held) if (n := generated_tokens(event)) is not None), None)
+            if not self._lookups.lookup_calls(message):
+                finish = next((f for event in held if (f := first_choice(event).get("finish_reason"))), None)
+                if await self._lookups.retries(message, finish, generated) and await self._open_retry(message):
+                    retrying = message
+                    continue
                 async for last in self._ending(message, held):
                     yield last
                 return
-            generated = next((n for event in reversed(held) if (n := generated_tokens(event)) is not None), None)
             if (ending := await self._lookups.end_of_round(message, generated)) is not None:
                 async for last in self._ending(message, held, finish=ending.finish):
                     yield last
@@ -334,15 +475,33 @@ class LookupStream:
     async def aclose(self) -> None:
         await self._response.aclose()
 
+    async def _open_retry(self, empty: dict[str, Any]) -> bool:
+        """Stream the answer retry of an empty answer, continued after its thinking; False if
+        the engine refuses it or can't be reached for it."""
+        try:
+            response = await self._open_round(self._lookups.retry_request(self._body, self._messages, empty))
+        except httpx.TransportError as exc:
+            self._lookups.retry_failed(exc)
+            return False
+        if response.status_code != 200:
+            await response.aread()
+            await response.aclose()
+            self._lookups.retry_failed(response)
+            return False
+        self._response = response
+        return True
+
     def _relayed_part(self, event: dict[str, Any]) -> dict[str, Any] | None:
         """The part of an engine event the harness gets as it arrives: its thinking and text (a
         later round's set apart from the last round's by a blank line), and the reply's opening
-        role; not its tool calls, finish or usage. None if there is none."""
+        role; not its finish or usage, nor its tool calls if the reply is offered the lookup
+        tool. None if there is none."""
         choice = first_choice(event)
         delta = choice.get("delta")
         if not isinstance(delta, dict):
             return None
-        kept = {key: value for key, value in delta.items() if key not in ("tool_calls", "role") and value not in (None, "")}
+        held = ("tool_calls", "role") if self._lookups.offers_tool else ("role",)
+        kept = {key: value for key, value in delta.items() if key not in held and value not in (None, "")}
         for field in self._new_round.intersection(kept):
             kept[field] = f"\n\n{kept[field]}"
             self._new_round.discard(field)
@@ -360,9 +519,11 @@ class LookupStream:
     async def _ending(
         self, message: dict[str, Any], held: list[dict[str, Any]], *, finish: str | None = None
     ) -> AsyncIterator[dict[str, Any] | str]:
-        """The end of the reply: the harness's tool calls whole, then the held finish (`finish`
-        in its place, if given) and usage."""
-        last_round, dropped = _without_lookup_calls_in(message)
+        """The end of the reply: the harness's tool calls whole, unless they went out as they
+        came (no lookup tool offered), then the held finish (`finish` in its place, if given)
+        and usage."""
+        offered = self._lookups.offers_tool
+        last_round, dropped = _without_lookup_calls_in(message) if offered else (message, False)
         calls = last_round.get("tool_calls") or []
         # The transcript holds the reply as the harness heard it, every round's thinking and
         # text; the model's view, after lookup rounds, holds the last round's own (`seen`).
@@ -372,7 +533,7 @@ class LookupStream:
         if calls:
             self.message["tool_calls"] = calls
         self.seen = last_round if self._lookups.looked_up else None
-        if calls:
+        if calls and offered:
             delta = {"tool_calls": [{"index": i, **call} for i, call in enumerate(calls)]}
             yield self._as_first_round({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
         for event in held:

@@ -16,7 +16,18 @@ import pytest
 
 from tests.compacting import SUMMARY, answer, fold_reply, question, wait_for_background
 from tests.conftest import client_for, make_app, make_proxy, upstreams
-from tests.conversations import completion, conversation_of, reply, send, transcript, user
+from tests.conversations import (
+    completion,
+    conversation_of,
+    engine_event,
+    events_of,
+    reply,
+    said,
+    send,
+    transcript,
+    usage,
+    user,
+)
 from tests.fakes import FakeLlamaServer, parse_sse
 from tests.harness import LeavingHarness
 from tests.retrieving import ALONE_CONFIG, ASK_RELAY, LOOKUP_CONFIG, RELAY_ANSWER, compacted
@@ -41,10 +52,6 @@ async def proxy(tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
     as by default."""
     async with make_proxy(tmp_path, upstreams(engine, worker), config=LOOKUP_CONFIG) as client:
         yield client
-
-
-def usage(prompt: int, completion_tokens: int) -> dict[str, int]:
-    return {"prompt_tokens": prompt, "completion_tokens": completion_tokens, "total_tokens": prompt + completion_tokens}
 
 
 def calls(*calls: tuple[str, str, dict[str, Any]], thought: str = "Let me look.", tokens: int = 5) -> dict[str, Any]:
@@ -383,24 +390,6 @@ async def test_a_lookup_brings_back_nothing_already_in_view_from_this_turn(
     assert RELAY_ANSWER not in final[-3]["content"] and RELAY_ANSWER not in final[-1]["content"]
 
 
-def engine_event(
-    delta: dict[str, Any] | None = None,
-    finish: str | None = None,
-    *,
-    completion_id: str = "chatcmpl-r1",
-    tokens: dict[str, int] | None = None,
-) -> dict[str, Any]:
-    """One event of a streamed reply from the engine."""
-    event: dict[str, Any] = {
-        "id": completion_id,
-        "object": "chat.completion.chunk",
-        "choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish}],
-    }
-    if tokens is not None:
-        event["usage"] = tokens
-    return event
-
-
 def call_deltas(call_id: str, name: str, arguments: dict[str, Any], index: int = 0) -> list[dict[str, Any]]:
     """A tool call as the engine streams it: its name, then its arguments in two pieces."""
     text = json.dumps(arguments)
@@ -427,16 +416,6 @@ ANSWER_ROUND = [
 ]
 # The text a harness hears from the two rounds: each round's after the last's, a blank line apart.
 HEARD = "Checking. \n\nThe relay listens on 8443."
-
-
-def events_of(body: bytes) -> list[dict[str, Any]]:
-    """The JSON events of a streamed reply the harness got."""
-    return [event for event in parse_sse(body) if isinstance(event, dict)]
-
-
-def said(events: list[dict[str, Any]], field: str) -> str:
-    """One delta field (content, reasoning_content) across the events, concatenated."""
-    return "".join(e["choices"][0]["delta"].get(field) or "" for e in events if e.get("choices"))
 
 
 async def test_a_streamed_request_is_offered_the_lookup_tool_too(
@@ -502,6 +481,64 @@ async def test_a_streamed_reply_s_lookup_rounds_come_back_on_the_next_request(
     assert recorded["reasoning_content"] == "Let me look.\n\nNow I know."
 
 
+# A streamed round that thinks, then ends without saying anything (an empty answer), and the
+# answer retry that continues it after its thinking.
+EMPTY_ROUND = [
+    engine_event({"role": "assistant", "reasoning_content": "Now I know."}, completion_id="chatcmpl-r2"),
+    engine_event(finish="stop", completion_id="chatcmpl-r2", tokens=usage(120, 3)),
+]
+RETRY_ROUND = [
+    engine_event({"role": "assistant", "content": "The relay listens on 8443."}, completion_id="chatcmpl-r3"),
+    engine_event(finish="stop", completion_id="chatcmpl-r3", tokens=usage(125, 7)),
+]
+
+
+async def test_an_empty_answer_after_a_lookup_round_is_retried_and_comes_back_as_the_retry_saw_it(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    history = [*await compacted(proxy, engine, worker), ASK_AGAIN]
+    engine.reply_stream(LOOKUP_ROUND)
+    engine.reply_stream(EMPTY_ROUND)
+    engine.reply_stream(RETRY_ROUND)
+
+    response = await send(proxy, None, history, stream=True)
+    second_round, retry = (request["messages"] for request in engine.requests[-2:])
+    engine.reply_json(completion("You're welcome.", "Polite."))
+    await send(proxy, None, [*history, reply(HEARD), user("Thanks.")])
+
+    events = events_of(response.content)
+    assert said(events, "content") == HEARD
+    assert events[-1]["usage"] == usage(100 + 120 + 125, 5 + 3 + 7)
+    assert retry == [*second_round, {"role": "assistant", "content": "", "reasoning_content": "Now I know."}]
+    next_request = engine.requests[-1]["messages"]
+    assert next_request[: len(second_round)] == second_round
+    assert next_request[len(second_round)] == {
+        "role": "assistant", "content": "The relay listens on 8443.", "reasoning_content": "Now I know."
+    }
+
+
+async def test_an_answer_retry_that_calls_lookup_is_answered_with_its_thinking_counted_once(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    history = [*await compacted(proxy, engine, worker), ASK_AGAIN]
+    # An empty answer thinking four words (four tokens to the fake engine's tokenizer); its
+    # retry repeats that thinking, as llama-server's whole reply does, and calls lookup.
+    engine.reply_json(completion("", "Need maybe a tool.", "chatcmpl-empty"))
+    engine.reply_json(calls(lookup("relay port"), thought="Need maybe a tool."))
+    engine.reply_json(answered(LOOKED_UP_ANSWER))
+
+    payload = (await send(proxy, None, history)).json()
+
+    assert payload["choices"][0]["message"]["content"] == LOOKED_UP_ANSWER
+    first, retry, after_lookup = engine.requests[-3:]
+    hidden_call, result = after_lookup["messages"][len(first["messages"]):]
+    assert hidden_call["reasoning_content"] == "Need maybe a tool."
+    assert [c["function"]["name"] for c in hidden_call["tool_calls"]] == [LOOKUP]
+    assert result["role"] == "tool"
+    assert "continue_final_message" not in after_lookup
+    assert retry["reasoning_budget_tokens"] == after_lookup["reasoning_budget_tokens"] == first["reasoning_budget_tokens"] - 4
+
+
 async def test_a_streamed_reply_s_harness_tool_calls_arrive_whole_and_a_discarded_one_never_does(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
@@ -535,7 +572,7 @@ async def test_a_streamed_reply_s_harness_tool_calls_arrive_whole_and_a_discarde
     assert [e["choices"][0]["finish_reason"] for e in events if e["choices"][0]["finish_reason"]] == ["tool_calls"]
 
 
-async def test_a_streamed_reply_without_lookups_tells_the_harness_what_the_engine_s_own_stream_did(
+async def test_a_streamed_reply_without_lookups_tells_the_harness_what_one_not_offered_the_tool_does(
     tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
     replies = {}

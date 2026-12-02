@@ -216,17 +216,19 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             upstream_body = {**prepared.body, "messages": turn.prompt}
             # From the first compaction on, the prompt's start has changed anyway: the lookup tool
             # joins the tools there, and stays (ADR 0007).
-            if profile.lookup_tool and turn.out_of_view is not None:
+            searched = turn.out_of_view if profile.lookup_tool else None
+            if searched is not None:
                 upstream_body = with_lookup_tool(upstream_body)
-                lookups = Lookups(
-                    retriever,
-                    turn.out_of_view,
-                    # The reply's output cap and reasoning budget, which its rounds share.
-                    RoundLimits(config.thinking, prepared, count_tokens),
-                    limit=config.managed.max_lookups_per_reply,
-                    conversation_id=turn.conversation_id,
-                    shown=retrieval.sources if retrieval is not None else (),
-                )
+            # Every managed reply has rounds: its lookups, if offered, and its answer retry (ADR 0008).
+            lookups = Lookups(
+                retriever,
+                searched,
+                # The reply's output cap and reasoning budget, which its rounds share.
+                RoundLimits(config.thinking, prepared, count_tokens),
+                limit=config.managed.max_lookups_per_reply,
+                conversation_id=turn.conversation_id,
+                shown=retrieval.sources if retrieval is not None else (),
+            )
             # So a harness that sent no header can name the conversation from now on.
             reply_headers[CONVERSATION_HEADER] = turn.conversation_id
 
@@ -267,7 +269,8 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 return relay_engine_error(api, reply.status_code, reply.content)
             usage.observe_completion(payload)
             await usage.log(count_tokens)
-            # A reply the lookups left as it was reaches the harness as the engine sent it, byte for byte.
+            # A reply its rounds left as it was (no lookup, no answer retry) reaches the harness as
+            # the engine sent it, byte for byte.
             content = reply.content if json.loads(reply.content) == payload else json.dumps(payload).encode()
             return Response(content, media_type="application/json", headers=reply_headers)
 
@@ -306,18 +309,15 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 )
 
         async def relay() -> AsyncIterator[bytes]:
+            """A passthrough reply, as the engine streams it."""
             try:
                 async for data in reply.aiter_bytes():
                     for event in decoder.feed(data):
                         usage.observe(event)
                         hold.completion_id = usage.completion_id
-                        if turn is not None:
-                            turn.observe(event)
                         if prepared.thinking_on and watcher.observe(event):
                             await end_thinking(watcher.completion_id)
                     yield data
-                if turn is not None and turn.record_streamed():
-                    after_recording(turn, upstream_url, upstream_body)
             finally:
                 await reply.aclose()
                 hold.release()
@@ -336,7 +336,9 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             """Stream one more round of a streamed reply."""
             return await client.send(client.build_request("POST", f"{upstream_url}{api.path}", json=round_body), stream=True)
 
-        async def relay_with_lookups(lookups: Lookups, turn: ManagedTurn) -> AsyncIterator[bytes]:
+        async def relay_managed(lookups: Lookups, turn: ManagedTurn) -> AsyncIterator[bytes]:
+            """A managed reply, relayed event by event across its rounds (its lookups, if
+            offered, and its answer retry)."""
             stream = LookupStream(lookups, reply, upstream_body, open_round, observe_round_event)
             try:
                 async for event in stream.events():
@@ -355,7 +357,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
 
         # The background release covers a client that disconnects before the relay starts.
         return StreamingResponse(
-            relay() if lookups is None or turn is None else relay_with_lookups(lookups, turn),
+            relay() if lookups is None or turn is None else relay_managed(lookups, turn),
             media_type="text/event-stream",
             headers=reply_headers,
             background=BackgroundTask(hold.release),

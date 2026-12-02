@@ -229,8 +229,8 @@ def _level_for_budget(thinking: ThinkingSettings, budget: Any) -> str:
 
 
 class RoundLimits:
-    """What one reply's output cap and reasoning budget leave for its next lookup round, as its
-    rounds spend them (ADR 0007): the harness's cap and the reasoning budget cover the whole
+    """What one reply's output cap and reasoning budget leave for its next round (a lookup round
+    or its answer retry), as its rounds spend them (ADR 0007): the harness's cap and the reasoning budget cover the whole
     reply, so each later round asks the engine only for what the earlier ones left, the budget
     shrunk again to leave the answer its room within what is left of the cap. `count_tokens`
     sizes a round's reasoning with the engine's tokenizer (None if it can't)."""
