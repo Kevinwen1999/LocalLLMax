@@ -172,6 +172,9 @@ class Profile:
     sampling_overrides: dict[str, float | int]
     # The thinking level used when the harness doesn't ask for one.
     default_thinking_level: str
+    # Managed only: once the conversation is compacted, each new user message brings back the
+    # out-of-view messages that match it (retrieval).
+    retrieval: bool = False
 
 
 @dataclass(frozen=True)
@@ -300,6 +303,14 @@ def _parse_profile(
         raise ValueError(
             f"profile {name!r} has thinking level {level!r}; levels: {', '.join(thinking.levels)}"
         )
+    if kind != "managed" and "retrieval" in raw:
+        raise ValueError(
+            f"profile {name!r} sets `retrieval`, which only managed profiles have: a {kind} profile's "
+            "history reaches the model as sent"
+        )
+    retrieval = raw.get("retrieval", kind == "managed")
+    if not isinstance(retrieval, bool):
+        raise ValueError(f"profile {name!r} has retrieval {retrieval!r}; it must be true or false")
     return Profile(
         name=name,
         kind=kind,
@@ -307,6 +318,7 @@ def _parse_profile(
         upstream_model=raw["upstream_model"],
         sampling_overrides=dict(raw.get("sampling", {})),
         default_thinking_level=level,
+        retrieval=retrieval,
     )
 
 

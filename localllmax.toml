@@ -128,6 +128,8 @@ default_thinking_level = "off"
 
 # The proxy keeps these conversations itself: their transcripts, plus the global memory that
 # reaches every one of them. A harness names the conversation with an X-Conversation-Id header.
+# Once a conversation is compacted, each new user message brings back the out-of-view messages
+# that match it (retrieval); `retrieval = false` on a profile turns that off.
 [profiles."qwen3.8-managed"]
 kind = "managed"
 upstream = "main"

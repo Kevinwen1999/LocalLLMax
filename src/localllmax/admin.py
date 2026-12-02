@@ -61,7 +61,7 @@ def admin_routes(store: Store, jobs: BackgroundJobs) -> list[Route]:
 
     async def search(request: Request) -> JSONResponse:
         """Transcript messages matching a full-text query, so the operator can check what the
-        index holds (v2 retrieval will read it into prompts)."""
+        index holds (the index retrieval searches)."""
         query = request.query_params.get("q", "").strip()
         if not query:
             return JSONResponse({"error": "Send ?q=<FTS5 query>."}, status_code=400)
