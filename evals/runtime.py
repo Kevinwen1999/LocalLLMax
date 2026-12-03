@@ -39,6 +39,7 @@ import httpx
 from evals.conversations import CONVERSATIONS, ScriptedConversation
 from localllmax.config import Config, load_config
 from localllmax.governor import BUDGET_REACHED_LOG, LOOP_ENDED_LOG
+from localllmax.lookup import is_empty_answer
 
 # A later turn should process only its new message plus the chat template's turn markers;
 # more than this many extra tokens means part of the history was reprocessed.
@@ -76,6 +77,13 @@ class Reply:
     ttft_s: float | None = None
     total_s: float = 0.0
     timings: dict[str, Any] = field(default_factory=dict)
+    finish_reason: str | None = None
+
+    @property
+    def is_empty_answer(self) -> bool:
+        """The model thought, then ended of its own accord with no text (the evals send no tools,
+        so a reply has no tool calls), by the proxy's own rule."""
+        return is_empty_answer({"content": self.content, "reasoning_content": self.reasoning}, self.finish_reason)
 
     @property
     def cached_tokens(self) -> int | None:
@@ -138,6 +146,8 @@ def read_reply(events: Iterator[dict[str, Any]], started: float, reply: Reply | 
             reply.timings = event["timings"]
         choices = event.get("choices") or []
         delta = choices[0].get("delta", {}) if choices else {}
+        if choices and choices[0].get("finish_reason"):
+            reply.finish_reason = choices[0]["finish_reason"]
         if (delta.get("content") or delta.get("reasoning_content")) and reply.ttft_s is None:
             reply.ttft_s = time.perf_counter() - started
         reply.content += delta.get("content") or ""

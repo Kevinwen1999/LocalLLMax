@@ -23,6 +23,7 @@ from evals.recall import (
 )
 from evals.runtime import Reply, utf8_console
 from localllmax.config import load_config
+from localllmax.lookup import ANSWER_RETRY_LOG
 
 CONFIG = load_config(Path("localllmax.toml"))
 # The answer part of one reply, generously; the chat template drops earlier turns' thinking.
@@ -113,10 +114,13 @@ LME_ITEM = {
 
 class FakeProxy:
     """The proxy's HTTP API as the eval uses it: streamed chats, background waits, snapshots,
-    and transcripts whose question and reply carry snippets and lookups."""
+    and transcripts whose question and reply carry snippets and lookups. Every reply streams
+    `answer` (a delta) and ends with `finish`."""
 
-    def __init__(self) -> None:
+    def __init__(self, answer: dict[str, str] | None = None, finish: str = "stop") -> None:
         self.chats: list[tuple[str | None, dict[str, object]]] = []
+        self.answer = answer or {"content": "Level 3."}
+        self.finish = finish
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -124,8 +128,8 @@ class FakeProxy:
             body = json.loads(request.content)
             self.chats.append((request.headers.get("X-Conversation-Id"), body))
             events = [
-                {"id": "c", "choices": [{"index": 0, "delta": {"content": "Level 3."}, "finish_reason": None}]},
-                {"id": "c", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                {"id": "c", "choices": [{"index": 0, "delta": self.answer, "finish_reason": None}]},
+                {"id": "c", "choices": [{"index": 0, "delta": {}, "finish_reason": self.finish}]},
             ]
             sse = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
             conversation = request.headers.get("X-Conversation-Id") or "c-branch"
@@ -185,13 +189,65 @@ def test_the_recall_report_gives_each_answer_s_snippets_and_lookups_and_their_me
     report = render(Settings(Path("x.toml"), 2500, "low", None, 2, commit="abc1234"), evaluation, proxy_log="")
 
     assert (
-        "| Profile | Planted facts | LongMemEval | Snippets per answer | Lookups per answer "
+        "| Profile | Planted facts | LongMemEval | Empty answers | Snippets per answer | Lookups per answer "
         "| TTFT median, planted turns (s) | TTFT median, LongMemEval questions (s) |"
     ) in report
     # No planted turns ran under it: no planted TTFT, and the questions' TTFT instead.
-    assert "| qwen3.8-managed | - | 1/2 (50%) | 3.0 | 0.5 | - | 1.50 |" in report
+    assert "| qwen3.8-managed | - | 1/2 (50%) | 0/2 | 3.0 | 0.5 | - | 1.50 |" in report
     assert "| qwen3.8-managed | longmemeval | q1 | multi-session | yes | 4 | 1 |" in report
     assert "| qwen3.8-managed | longmemeval | q2 | multi-session | no | 2 | 0 |" in report
+
+
+def test_the_recall_report_counts_each_profile_s_empty_answers() -> None:
+    # The model thinks its way to the answer, then ends its turn without writing it.
+    empty = fake_evaluation(FakeProxy(answer={"reasoning_content": "It's level 3. Final."}))
+    empty.longmemeval("qwen3.8-managed", LME_ITEM)
+    answered = fake_evaluation(FakeProxy())
+    answered.longmemeval("qwen3.8-fast", LME_ITEM)
+    empty.answers += answered.answers
+
+    report = render(Settings(Path("x.toml"), 2500, "low", None, 1), empty, proxy_log="")
+
+    assert "| Profile | Planted facts | LongMemEval | Empty answers | Snippets per answer |" in report
+    assert "| qwen3.8-managed | - | - | 1/1, 1 left empty | 2.0 |" in report
+    assert "| qwen3.8-fast | - | - | 0/1 | 2.0 |" in report
+
+
+def test_an_empty_answer_the_answer_retry_rescued_still_counts_as_one() -> None:
+    # The harness got the retry's answer; the proxy log says the reply was an empty answer first.
+    evaluation = fake_evaluation(FakeProxy())
+    evaluation.longmemeval("qwen3.8-managed", LME_ITEM)
+    proxy_log = f"INFO localllmax.lookup {ANSWER_RETRY_LOG} c of conversation lme-1: continuing it after its thinking"
+
+    report = render(Settings(Path("x.toml"), 2500, "low", None, 1), evaluation, proxy_log=proxy_log)
+
+    assert "| qwen3.8-managed | - | - | 1/1, 0 left empty | 2.0 |" in report
+
+
+def test_an_answer_cut_off_at_the_output_cap_while_thinking_is_not_an_empty_answer() -> None:
+    evaluation = fake_evaluation(FakeProxy(answer={"reasoning_content": "Level 3, or was it"}, finish="length"))
+    evaluation.longmemeval("qwen3.8-managed", LME_ITEM)
+
+    report = render(Settings(Path("x.toml"), 2500, "low", None, 1), evaluation, proxy_log="")
+
+    assert "| qwen3.8-managed | - | - | 0/1 | 2.0 |" in report
+
+
+def test_the_recall_report_gives_each_answer_s_time_to_first_token() -> None:
+    evaluation = Evaluation(Proxy(httpx.Client(), ""), CONFIG, "run", DEFAULT_TURN_EFFORT, None)
+    evaluation.answers = [
+        Answer("qwen3.8-managed", "longmemeval", "q1", "multi-session", "Q?", "A", Reply(content="A", ttft_s=17.3),
+               judge_prompt="", correct=True, added=AdditionCounts(4, 0)),
+        Answer("qwen3.8-passthrough", "planted", "coding", "name", "Q?", "A", Reply(content="A"),
+               judge_prompt="", correct=True),
+    ]
+
+    report = render(Settings(Path("x.toml"), 2500, "low", None, 1), evaluation, proxy_log="")
+
+    assert "| Profile | Suite | Source | Kind | Right | Snippets | Lookups | TTFT (s) |" in report
+    assert "| qwen3.8-managed | longmemeval | q1 | multi-session | yes | 4 | 0 | 17.30 |" in report
+    # A reply with no time to first token recorded.
+    assert "| qwen3.8-passthrough | planted | coding | name | yes | - | - | - |" in report
 
 
 def test_the_recall_report_records_the_commit_the_profiles_switches_and_the_retrieval_settings() -> None:
