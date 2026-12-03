@@ -25,7 +25,7 @@ In detail:
   - `tools/`, `data/` and `logs/` were linked to the main checkout, so the engine build, models, store and LongMemEval file are the same files.
 - **Command:** `python -u -m evals.recall --config eval-v2.toml --profiles qwen3.8-managed-retrieval --longmemeval 30 --longmemeval-profiles qwen3.8-managed-retrieval`.
   - The planted facts ran first and LongMemEval-30 after, the order of the v2 run, all under the one profile.
-- **Config:** `eval-v2.toml` (kept locally, not in the repo) as in the v2 run, plus one profile:
+- **Config:** `eval-v2.toml` as in the v2 run, plus one profile (the file has been in the repo since; it was kept locally then):
 
   ```toml
   [profiles."qwen3.8-managed-retrieval"]

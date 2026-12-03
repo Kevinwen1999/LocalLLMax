@@ -1,0 +1,143 @@
+# LocalLLMax config: the one file for ports, llama-servers, profiles and thinking.
+# `python -m localllmax up` starts every [upstream.*] that has a `launch` table, then the proxy.
+
+[proxy]
+# Loopback only; any other address is refused at startup.
+host = "127.0.0.1"
+port = 4000
+
+# The pinned llama.cpp build (CUDA 12.4 binaries; use the 13.5 ones only if nvidia-smi shows CUDA 13.5+).
+# Download: gh release download b12835 --repo ggml-org/llama.cpp
+#   --pattern llama-b12835-bin-win-cuda-12.4-x64.zip --pattern cudart-llama-bin-win-cuda-12.4-x64.zip
+# and extract both into tools/llama.cpp/b12835/. Relative paths are relative to this file.
+[engine]
+llama_server = "tools/llama.cpp/b12835/llama-server.exe"
+build = "b12835"
+log_dir = "logs"
+
+# Main model on the RTX 3090. 9931 is llama-server's default port.
+[upstream.main]
+url = "http://127.0.0.1:9931"
+
+[upstream.main.launch]
+gpu = "RTX 3090"
+model = "~/.cache/lm-studio/models/lmstudio-community/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf"
+alias = "qwen3.8-27b"
+ctx_size = 65536
+parallel = 1
+cache_type_k = "q8_0"
+cache_type_v = "q8_0"
+flash_attn = "on"
+cache_ram_mib = 24576
+# Speculative decoding from the model's built-in MTP head. Off until the eval (#12) shows
+# it is faster and free of the known garbage-output issue on long-running CUDA/Windows servers.
+mtp = false
+
+# Worker model for compaction jobs, on the RTX 3070.
+[upstream.worker]
+url = "http://127.0.0.1:9932"
+
+[upstream.worker.launch]
+gpu = "RTX 3070"
+model = "~/.cache/lm-studio/models/lmstudio-community/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q6_K.gguf"
+alias = "qwen3.5-4b"
+ctx_size = 16384
+parallel = 1
+cache_type_k = "q8_0"
+cache_type_v = "q8_0"
+flash_attn = "on"
+cache_ram_mib = 2048
+
+# Embeddings on the RTX 3070: every transcript message is embedded for retrieval (v2).
+[upstream.embeddings]
+url = "http://127.0.0.1:9933"
+
+[upstream.embeddings.launch]
+gpu = "RTX 3070"
+model = "~/.cache/lm-studio/models/nomic-ai/nomic-embed-text-v1.5-GGUF/nomic-embed-text-v1.5.Q8_0.gguf"
+alias = "nomic-embed-text-v1.5"
+ctx_size = 2048
+embeddings = true
+# An embedding input must fit one ubatch; the proxy sends chunks of up to 2,000 characters
+# (ADR 0005), so keep the ubatch at the context size.
+extra_args = ["--batch-size", "2048", "--ubatch-size", "2048"]
+
+# Managed conversations (transcripts) and the global memory, in one SQLite file.
+[store]
+path = "data/eval-baseline.db"
+
+# Compaction: once a managed conversation's prompt passes the trigger, the oldest turns are
+# folded into its summary (written by the worker upstream) until the prompt is about the target.
+[managed]
+compaction_trigger_tokens = 24576
+compaction_target_tokens = 16384
+compaction_upstream = "worker"
+# Transcript text the worker folds in one pass (it has a 16K context); more takes several passes.
+compaction_fold_chars = 24000
+# The upstream that embeds every transcript message after the reply, for retrieval in v2.
+# Optional: without it, messages are only full-text indexed.
+embedding_upstream = "embeddings"
+
+# Thinking levels: reasoning budget in tokens ("off" disables thinking). A harness picks a
+# level with `reasoning_effort` (none/minimal -> off, low, medium, high/xhigh -> high).
+[thinking]
+# Keep the leading space and no trailing newline: other edges tokenize differently when the
+# next turn re-renders the history, which breaks cache reuse (docs/research/runtime-eval-2026-11-28.md).
+budget_message = " Considering the limited time by the user, I have to give the solution based on the thinking directly now."
+# A harness's output cap (max_tokens) counts thinking too. With thinking on and a cap, the
+# reasoning budget shrinks so the answer keeps this share of the cap (and at least
+# min_answer_tokens); a shrunk budget never goes below min_budget_tokens.
+answer_room_fraction = 0.5
+min_answer_tokens = 1024
+min_budget_tokens = 256
+
+# Loop detector: the latest `run_chars` of reasoning appearing `repeats` times within the
+# last `window_chars` ends thinking early. Characters stand in for tokens (about 4 each).
+[thinking.loop_detector]
+run_chars = 120
+repeats = 3
+window_chars = 4000
+
+[thinking.levels]
+off = 0
+low = 1024
+medium = 4096
+high = 12288
+
+# Profiles are chosen by the model name a harness selects (ADR 0004).
+[profiles."qwen3.8-passthrough"]
+kind = "passthrough"
+upstream = "main"
+upstream_model = "qwen3.8-27b"
+default_thinking_level = "medium"
+
+# For a harness's own small requests, such as opencode's session titles (its `small_model`):
+# no thinking, so they come back in seconds, and passthrough, so nothing is stored.
+[profiles."qwen3.8-passthrough-fast"]
+kind = "passthrough"
+upstream = "main"
+upstream_model = "qwen3.8-27b"
+default_thinking_level = "off"
+
+# The proxy keeps these conversations itself: their transcripts, plus the global memory that
+# reaches every one of them. A harness names the conversation with an X-Conversation-Id header.
+[profiles."qwen3.8-managed"]
+kind = "managed"
+upstream = "main"
+upstream_model = "qwen3.8-27b"
+default_thinking_level = "medium"
+
+[profiles."qwen3.8-fast"]
+kind = "managed"
+upstream = "main"
+upstream_model = "qwen3.8-27b"
+default_thinking_level = "off"
+
+# Sampler defaults are the Qwen3.8 model-card values for thinking, or its non-thinking values
+# when the thinking level is "off". Override any of them per profile; values a harness sends win.
+# [profiles."qwen3.8-passthrough".sampling]
+# temperature = 1.0
+# top_p = 0.95
+# top_k = 20
+# min_p = 0.0
+# presence_penalty = 0.0
