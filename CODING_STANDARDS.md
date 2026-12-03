@@ -40,6 +40,13 @@ the checks instead: ruff, mypy (strict) and pytest, run by `.githooks/pre-commit
   catches one copied between test files.
 - Test names state the behaviour in glossary terms.
 
+## Eval write-ups
+
+- A write-up in `docs/research/` that compares runs lists every difference between them: commit,
+  config, profiles, command. Each run's raw report and config can be traced back from it.
+- Its verdict rests only on results the write-up itself treats as real. A difference it calls
+  run-to-run variation can't then count as evidence for the verdict.
+
 ## Keeping things current
 
 - **Renames and behaviour changes** reach every mention: comments, docstrings, log messages,

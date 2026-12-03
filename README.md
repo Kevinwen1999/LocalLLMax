@@ -346,3 +346,21 @@ takes several minutes (per profile it runs under). The report lists every answer
 retrieved snippets the proxy added to its question and the lookups the model made in it, and
 gives their mean per profile. The eval's conversations are stored like any others, so point `up` at a
 config with its own `[store] path` to keep them out of your own.
+
+The recall runs written up in `docs/research/` used `eval-baseline.toml` and `eval-v2.toml`:
+`localllmax.toml` as it stood for the v1 baseline, each with its own store. Add a profile a new
+run needs to the config of the runs it compares with.
+
+## An eval at a past commit
+
+To compare with an earlier run on equal terms, run the eval with that run's code. Nothing may
+be serving on the config's proxy port; this brings up its own `up`, from a temporary worktree
+of the commit, and stops it after:
+
+```powershell
+.\.venv\Scripts\python -m evals.at_commit 2e425ba --config eval-v2.toml recall --longmemeval 30 --longmemeval-profiles qwen3.8-managed
+```
+
+Everything after `recall` or `runtime` goes to that eval. The config is this checkout's, so
+the engine, models, store and logs are this checkout's files too. The report is copied to
+`evals/reports/`, and `up`'s own output goes to `logs/up-at-commit.log`.
