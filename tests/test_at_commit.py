@@ -60,7 +60,10 @@ def test_the_worktree_holds_the_code_of_the_commit_asked_for(repo: Path) -> None
         assert "old" in (worktree / "src" / "localllmax" / "__init__.py").read_text(encoding="utf-8")
 
 
-def test_an_eval_run_in_the_worktree_imports_its_code_not_the_installed_checkout(repo: Path) -> None:
+@pytest.mark.parametrize("started_in", ["worktree", "repo"])  # the eval starts in one, `up` in the other
+def test_a_process_with_the_worktree_code_env_imports_its_code_not_the_installed_checkout(
+    repo: Path, started_in: str
+) -> None:
     # The editable install points `localllmax` at the main checkout; the worktree's must win.
     old = commit_version(repo, "old")
     commit_version(repo, "new")
@@ -68,7 +71,8 @@ def test_an_eval_run_in_the_worktree_imports_its_code_not_the_installed_checkout
     with checked_out(repo, old) as worktree:
         version = subprocess.run(
             [sys.executable, "-c", "import localllmax; print(localllmax.VERSION)"],
-            cwd=worktree, env=code_env(worktree), capture_output=True, text=True, check=True,
+            cwd=worktree if started_in == "worktree" else repo, env=code_env(worktree),
+            capture_output=True, text=True, check=True,
         )
     assert version.stdout.strip() == "old"
 

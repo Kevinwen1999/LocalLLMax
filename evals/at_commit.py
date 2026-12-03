@@ -55,7 +55,11 @@ def checked_out(repo: Path, commit: str) -> Iterator[Path]:
     """A temporary worktree of `repo` at `commit`, with the repo's LongMemEval data linked in."""
     scratch = Path(tempfile.mkdtemp(prefix="localllmax-at-"))
     worktree = scratch / "tree"
-    git(repo, "worktree", "add", "--detach", str(worktree), commit)
+    try:
+        git(repo, "worktree", "add", "--detach", str(worktree), commit)
+    except subprocess.CalledProcessError:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
     link = worktree / LONGMEMEVAL_DIR
     try:
         if (repo / LONGMEMEVAL_DIR).is_dir():
@@ -88,8 +92,8 @@ def proxy_answers(url: str) -> bool:
 
 
 @contextmanager
-def serving(worktree: Path, config: Path, log: Path) -> Iterator[None]:
-    """`up` from the worktree, until the block ends; then it and its engines are stopped."""
+def serving(repo: Path, worktree: Path, config: Path, log: Path) -> Iterator[None]:
+    """`up` with the worktree's code, until the block ends; then it and its engines are stopped."""
     url = proxy_url(config)
     if proxy_answers(url):
         raise SystemExit(f"A proxy is already serving {url}: stop it, or the eval would run against its code.")
@@ -97,7 +101,9 @@ def serving(worktree: Path, config: Path, log: Path) -> Iterator[None]:
     with log.open("w", encoding="utf-8") as out:
         up = subprocess.Popen(
             [sys.executable, "-m", "localllmax", "up", "--config", str(config)],
-            cwd=worktree, env=code_env(worktree), stdout=out, stderr=subprocess.STDOUT,
+            # Started from the repo, not the worktree: the engines it launches inherit the working
+            # directory and outlive it by a moment, which would hold the worktree open on removal.
+            cwd=repo, env=code_env(worktree), stdout=out, stderr=subprocess.STDOUT,
         )
         try:
             deadline = time.monotonic() + PROXY_START_TIMEOUT_S
@@ -123,7 +129,7 @@ def main() -> None:
 
     repo = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
     config = args.config.resolve()
-    with checked_out(repo, args.commit) as worktree, serving(worktree, config, repo / UP_LOG):
+    with checked_out(repo, args.commit) as worktree, serving(repo, worktree, config, repo / UP_LOG):
         status = subprocess.run(
             [sys.executable, "-u", "-m", f"evals.{args.eval}", "--config", str(config), *args.eval_args],
             cwd=worktree, env=code_env(worktree),
