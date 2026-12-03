@@ -2,17 +2,23 @@
 
 This run answers ticket #53: does the lookup tool add anything to retrieval? The v2 acceptance run (`recall-eval-2026-12-02.md`, #38) had both on and called the tool once, never on a LongMemEval question. This run repeats it with the tool off and retrieval on. Only `lookup_tool` changed.
 
-**Recommendation: keep `lookup_tool` on by default.**
-- **Retrieval only scored lower:** 23/30 on LongMemEval against v2's 28/30.
-- **The tool was not why.** v2 never called the tool on these questions, and the misses read as run-to-run variation, not lost memory (see [The five new misses](#the-five-new-misses)).
-- **Its costs are now small.**
-  - Its definition is 472 characters, in the cached start of a compacted conversation's prompt.
-  - The empty answers it may encourage are now caught by #52's answer retry.
-- **So there is no evidence for turning it off.** Doing so would give up the default that scored best for a saving of about a hundred tokens.
+**Recommendation: keep `lookup_tool` on by default. This run shows no measurable effect of the tool in either direction, and keeping it costs almost nothing now.**
+- **No sign it helps.** The model doesn't use it: one call in v2's 48 managed answers, none on LongMemEval. Retrieval does the work.
+- **No sign turning it off helps.** Retrieval only scored lower on LongMemEval: 23/30 against 28/30.
+  - That gap isn't the tool's doing. v2 made no lookups on these questions, and each new miss reads as run-to-run variation, not lost memory (see [The five new misses](#the-five-new-misses)).
+  - But it rules out the hope that recall improves without the tool.
+- **Its costs turned out small or already handled.** These are the two costs the ticket named:
+  - **Prompt:** the definition is about 470 characters, roughly 120 tokens. It joins the prompt's start at the first compaction and is reprocessed with the rest of the prompt after each compaction, which reprocesses that whole prompt anyway.
+  - **Empty answers:** the tool may make them more likely. There were 3 with it on (v2) and none with it off, which fits that guess. Main now continues an empty answer once after its thinking (#52), so an empty answer costs a retry round instead of a wrong answer.
+- **So nothing here justifies changing the default.** Kept on, the tool remains the only way to a detail retrieval doesn't bring. 1903aded below is such a case, though the model didn't take it.
 
 ## Settings
 
-Identical to the v2 run except for the profile:
+As in the v2 run, except for the profile and two things that don't touch the answers:
+- **One profile, not three.** This run ran one profile's planted facts, not v2's three. Each profile has its own conversations, so the others' absence changes nothing in this one's.
+- **A separate worktree.** It ran from one, described under the commit below.
+
+In detail:
 
 - **Commit:** `2e425ba`, the v2 run's commit, with a clean working tree (the report records it).
   - It ran from a separate worktree checked out at that commit. Main has since gained #52's answer retry, which would have hidden whether empty answers come back without the tool.
@@ -32,7 +38,7 @@ Identical to the v2 run except for the profile:
 
   That is `qwen3.8-managed` with the lookup tool off; retrieval stays on, its default.
 - **Retrieval settings:** the code's defaults, as in v2 (the report records them): relevance floor 0.5, allowance 1,000 tokens, clip window 1,200 characters, short queries under 200 characters.
-- **Store:** the same `data/eval-v2.db`. Each run's conversations carry its run id, so this run built its own conversations from scratch, and retrieval searches only the conversation it serves. The global memory is hand-edited only, and no one edited it.
+- **Store:** the same `data/eval-v2.db`. Each run's conversations carry its run id, so this run built its own conversations from scratch, and retrieval searches only the conversation it serves. The global memory, which only an operator edits, is empty.
 - **Everything else as in v2 and the baseline:**
   - llama.cpp build b12835.
   - Qwen3.8-27B Q4_K_M on the RTX 3090 with 64K context.
@@ -98,7 +104,7 @@ None of them is a question v2 answered by calling the tool: v2 made no lookups o
 - **15745da0 (user): the fact was right; the arithmetic was judged wrong.**
   - The snippets were again identical, with "three months".
   - This run answered "three months at that point, so about three and a half months as of today". The judge expected "three months".
-- **1903aded (assistant): v2's right answer wasn't recall.**
+- **1903aded (assistant): v2's right answer didn't come from its prompt.**
   - The question asks for the 7th job in an earlier list.
   - Neither run's snippets, summary or core memory had "Transcriptionist". v2 named it, with the right 6th and 8th items, from nothing in its prompt: it rebuilt the list the way the original assistant wrote it.
   - This run said honestly that it couldn't see the list. Here, a lookup would have been the right move, and v2 didn't make it either.
@@ -114,19 +120,8 @@ So the gap is five answers. In each, retrieval brought the same memory and the m
 
 - **18/18,** with no empty answers. v2's managed profile had 15/18, and all three misses were empty answers after thinking, in the coding conversation.
 - **The trace that mentioned the tool did not recur.** In v2, one empty trace mentioned the tool ("Need maybe no tool"). Here, the same three questions were answered in full.
-- **This fits #52's guess that offering the tool makes empty answers more likely.** One run of 18 facts can't confirm it. Either way, main now continues an empty answer once after its thinking (#52), so the empty answers cost nothing on main.
+- **This fits #52's guess that offering the tool makes empty answers more likely.** One run of 18 facts can't confirm it. Either way, main now continues an empty answer once after its thinking (#52), so on main an empty answer costs a retry round, not a wrong answer.
 
-## Recommendation
+## Next
 
-**Keep `lookup_tool` on by default.**
-
-- **For turning it off:**
-  - The model almost never calls it: once in 48 managed answers in v2, and on no LongMemEval question.
-  - The empty answers came back without it on, 3 against 0.
-- **Against turning it off:**
-  - The run with it off scored 5 lower on LongMemEval.
-  - The empty answers are handled on main by #52's retry.
-  - Its prompt cost is small and cached.
-- **On balance,** turning it off would trade the configuration that scored best for a saving that is negligible now.
-
-**What would change this:** a repeat of both profiles in one run (`--longmemeval-profiles qwen3.8-managed,qwen3.8-managed-retrieval`), on main with #52's retry. If the gap closes, the tool is dead weight, and turning it off simplifies the prompt. If it holds, the definition helps even when unused. That run is optional; nothing in this one calls for urgency.
+**What would change the recommendation:** a repeat of both profiles in one run (`--longmemeval-profiles qwen3.8-managed,qwen3.8-managed-retrieval`), on main with #52's retry. If the gap closes, the tool is dead weight, and turning it off simplifies the prompt. If it holds, the definition helps even when unused. That run is optional; nothing in this one calls for urgency.

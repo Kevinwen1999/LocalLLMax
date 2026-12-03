@@ -116,6 +116,6 @@ The baseline's main failure modes are still there: summaries over budget and cor
 
 ## Next
 
-- **Empty answers after thinking need their own ticket: #52.** The baseline write-up said they would if they came back. A proxy-side fix could notice a reply with thinking, no text and no tool calls, and ask again. A test run should also check whether offering the lookup tool makes it more likely.
+- **Empty answers after thinking need their own ticket: #52.** The baseline write-up said they would if they came back. A proxy-side fix could notice a reply with thinking, no text and no tool calls, and ask again. A test run should also check whether offering the lookup tool makes it more likely. The retrieval-only run (`recall-eval-2026-12-02-retrieval-only.md`) had none, against 3 here.
 - **Find out whether the lookup tool earns its place: #53.** It was called once. A LongMemEval run with retrieval only (`lookup_tool = false`, through `--longmemeval-profiles`) would show what it adds, if anything. It costs prompt tokens at the start of every compacted conversation. Answered in `recall-eval-2026-12-02-retrieval-only.md`: keep it on.
 - **No settings need tuning for the bar.** The floor, allowance and clip window can stay at their defaults. The preference miss, where the snippets were there but unused, is a model behaviour, not a retrieval setting.
