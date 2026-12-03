@@ -23,6 +23,7 @@ from evals.recall import (
 )
 from evals.runtime import Reply, utf8_console
 from localllmax.config import load_config
+from localllmax.lookup import ANSWER_RETRY_LOG
 
 CONFIG = load_config(Path("localllmax.toml"))
 # The answer part of one reply, generously; the chat template drops earlier turns' thinking.
@@ -208,8 +209,19 @@ def test_the_recall_report_counts_each_profile_s_empty_answers() -> None:
     report = render(Settings(Path("x.toml"), 2500, "low", None, 1), empty, proxy_log="")
 
     assert "| Profile | Planted facts | LongMemEval | Empty answers | Snippets per answer |" in report
-    assert "| qwen3.8-managed | - | - | 1/1 | 2.0 |" in report
+    assert "| qwen3.8-managed | - | - | 1/1, 1 left empty | 2.0 |" in report
     assert "| qwen3.8-fast | - | - | 0/1 | 2.0 |" in report
+
+
+def test_an_empty_answer_the_answer_retry_rescued_still_counts_as_one() -> None:
+    # The harness got the retry's answer; the proxy log says the reply was an empty answer first.
+    evaluation = fake_evaluation(FakeProxy())
+    evaluation.longmemeval("qwen3.8-managed", LME_ITEM)
+    proxy_log = f"INFO localllmax.lookup {ANSWER_RETRY_LOG} c of conversation lme-1: continuing it after its thinking"
+
+    report = render(Settings(Path("x.toml"), 2500, "low", None, 1), evaluation, proxy_log=proxy_log)
+
+    assert "| qwen3.8-managed | - | - | 1/1, 0 left empty | 2.0 |" in report
 
 
 def test_an_answer_cut_off_at_the_output_cap_while_thinking_is_not_an_empty_answer() -> None:
@@ -218,7 +230,7 @@ def test_an_answer_cut_off_at_the_output_cap_while_thinking_is_not_an_empty_answ
 
     report = render(Settings(Path("x.toml"), 2500, "low", None, 1), evaluation, proxy_log="")
 
-    assert "| qwen3.8-managed | - | - | 0/1 |" in report
+    assert "| qwen3.8-managed | - | - | 0/1 | 2.0 |" in report
 
 
 def test_the_recall_report_gives_each_answer_s_time_to_first_token() -> None:

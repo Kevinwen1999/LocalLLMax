@@ -319,8 +319,8 @@ coding and research conversations that plant facts early, push them through seve
 compactions with long pastes, change one and retract another, and then ask about each one.
 It also runs a LongMemEval subset through the managed profile. The main model grades every
 answer with LongMemEval's judge prompts. The report gives recall per profile, per fact type
-and per number of compactions, beside time to first token and cache-hit %, and lists every
-miss with the question and the answer given.
+and per number of compactions, beside time to first token, cache-hit % and empty answers, and
+lists every miss with the question and the answer given.
 
 LongMemEval's data (277 MB, MIT licence) goes in `data/longmemeval/`:
 
@@ -345,8 +345,10 @@ Each LongMemEval question feeds about 125K tokens of chat history through compac
 takes several minutes (per profile it runs under). The report lists every answer with the
 retrieved snippets the proxy added to its question, the lookups the model made in it and its
 time to first token, and gives the snippets' and lookups' mean per profile. It also counts each
-profile's empty answers: the model thought, then ended its turn without writing anything. The eval's conversations are stored like any others, so point `up` at a
-config with its own `[store] path` to keep them out of your own.
+profile's empty answers, including those the answer retry then got an answer for (found by the
+retry's line in the proxy log), and how many reached the harness empty. The eval's conversations
+are stored like any others, so point `up` at a config with its own `[store] path` to keep them
+out of your own.
 
 The recall runs written up in `docs/research/` used `eval-baseline.toml` and `eval-v2.toml`:
 `localllmax.toml` as it stood for the v1 baseline, each with its own store. Add a profile a new

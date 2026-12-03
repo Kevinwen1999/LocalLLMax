@@ -37,6 +37,9 @@ from localllmax.store import Addition, Lookup
 from localllmax.text import estimated_tokens, message_text
 
 log = logging.getLogger("localllmax.lookup")
+# Logged with the reply's completion id right after it, for every answer retry; the recall
+# eval finds the retried replies by it.
+ANSWER_RETRY_LOG = "answer retry of empty answer in reply"
 
 LOOKUP_TOOL_NAME = "lookup_earlier_conversation"
 LOOKUP_TOOL = {
@@ -228,7 +231,8 @@ class Lookups:
         self._retried = True
         self._counted_thinking = message["reasoning_content"]
         log.info(
-            "empty answer in reply %s of conversation %s; answer retry: continuing it after its thinking",
+            "%s %s of conversation %s: continuing it after its thinking",
+            ANSWER_RETRY_LOG,
             self._first_id,
             self._conversation_id,
         )

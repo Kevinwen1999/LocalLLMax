@@ -23,7 +23,8 @@ Needs `python -m localllmax up` running, with the same config. It:
 
 The report in evals/reports/ gives recall per profile, per fact type and per number of
 compactions the fact went through, alongside time to first token, cache-hit percentage and
-loop rate, and each profile's empty answers. It lists every answer with the retrieved snippets
+loop rate, and each profile's empty answers (with those the answer retry rescued, from the
+proxy log). It lists every answer with the retrieved snippets
 the proxy added to its question, the lookups the model made in it (read from the admin
 transcript view) and its time to first token, and every miss with its question, correct
 answer and the answer given.
@@ -50,7 +51,7 @@ from evals.planted import PLANTED, Fact, Filler, PlantedConversation, filler_tex
 from evals.runtime import LogTail, Reply, mean_or_none, percent, read_reply, sse_events, utf8_console
 from localllmax.config import Config, load_config
 from localllmax.governor import LOOP_ENDED_LOG
-from localllmax.lookup import is_empty_answer
+from localllmax.lookup import ANSWER_RETRY_LOG
 
 LONGMEMEVAL_PATH = Path("data/longmemeval/longmemeval_s_cleaned.json")
 LONGMEMEVAL_TYPES = (
@@ -108,11 +109,6 @@ class Answer:
     correct: bool | None = None
     # What the proxy added for the question; None where it keeps no transcript (passthrough).
     added: AdditionCounts | None = None
-
-    @property
-    def empty(self) -> bool:
-        """An empty answer: the model thought, then ended of its own accord without writing anything."""
-        return is_empty_answer(as_echoed(self.reply), self.reply.finish_reason)
 
 
 @dataclass
@@ -470,10 +466,27 @@ def recall_table(title: str, answers: list[Answer], key: Callable[[Answer], str]
     return [*out, ""]
 
 
+def logged_replies(proxy_log: str, marker: str, id_after: str) -> set[str]:
+    """The completion ids of the replies the proxy logged a `marker` line for, each read from
+    right after `id_after` in its line."""
+    return {line.split(id_after)[1].split()[0] for line in proxy_log.splitlines()
+            if marker in line and id_after in line}
+
+
 def loops_ended(replies: Iterable[Reply], proxy_log: str) -> int:
-    ended = {line.split("completion=")[1].split()[0] for line in proxy_log.splitlines()
-             if LOOP_ENDED_LOG in line and "completion=" in line}
+    ended = logged_replies(proxy_log, LOOP_ENDED_LOG, "completion=")
     return sum(1 for reply in replies if reply.completion_id in ended)
+
+
+def empty_answers_cell(answers: list[Answer], proxy_log: str) -> str:
+    """How many of the answers were empty answers, whether or not the answer retry then got the
+    model to write one, and how many reached the harness empty."""
+    if not answers:
+        return "-"
+    retried = logged_replies(proxy_log, ANSWER_RETRY_LOG, f"{ANSWER_RETRY_LOG} ")
+    empty = [a for a in answers if a.reply.is_empty_answer or a.reply.completion_id in retried]
+    left = sum(a.reply.is_empty_answer for a in answers)
+    return f"{len(empty)}/{len(answers)}" + (f", {left} left empty" if empty else "")
 
 
 def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
@@ -505,8 +518,9 @@ def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
         "out each conversation's first turn. TTFT (LongMemEval questions) is over the questions asked after each "
         "history.",
         "",
-        "Empty answers: answers in which the model thought, then ended its turn without writing anything "
-        "(over all the profile's answers). Snippets per answer: retrieved snippets the proxy added to the "
+        "Empty answers: answers in which the model thought, then ended of its own accord with no text, "
+        "including those the answer retry then got an answer for (from the proxy log); how many of them "
+        "reached the harness empty follows. Snippets per answer: retrieved snippets the proxy added to the "
         "question; lookups per answer: lookup tool calls in the answer (both means over the profile's answers).",
         "",
         "| Profile | Planted facts | LongMemEval | Empty answers | Snippets per answer | Lookups per answer "
@@ -523,7 +537,7 @@ def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
         out.append(
             f"| {profile} | {recall_cell([a for a in own if a.suite == 'planted'])} | "
             f"{recall_cell([a for a in own if a.suite == 'longmemeval'])} | "
-            f"{sum(a.empty for a in own)}/{len(own)} | "
+            f"{empty_answers_cell(own, proxy_log)} | "
             f"{mean_cell([a.snippets for a in added])} | {mean_cell([a.lookups for a in added])} | "
             f"{median_cell([r.ttft_s for r in replies])} | "
             f"{median_cell([a.reply.ttft_s for a in own if a.suite == 'longmemeval'])} | "
