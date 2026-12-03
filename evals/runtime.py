@@ -76,6 +76,7 @@ class Reply:
     ttft_s: float | None = None
     total_s: float = 0.0
     timings: dict[str, Any] = field(default_factory=dict)
+    finish_reason: str | None = None
 
     @property
     def cached_tokens(self) -> int | None:
@@ -138,6 +139,8 @@ def read_reply(events: Iterator[dict[str, Any]], started: float, reply: Reply | 
             reply.timings = event["timings"]
         choices = event.get("choices") or []
         delta = choices[0].get("delta", {}) if choices else {}
+        if choices and choices[0].get("finish_reason"):
+            reply.finish_reason = choices[0]["finish_reason"]
         if (delta.get("content") or delta.get("reasoning_content")) and reply.ttft_s is None:
             reply.ttft_s = time.perf_counter() - started
         reply.content += delta.get("content") or ""

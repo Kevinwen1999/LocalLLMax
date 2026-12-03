@@ -343,8 +343,9 @@ With `up` running (and the same `--config` as `up`):
 
 Each LongMemEval question feeds about 125K tokens of chat history through compaction, which
 takes several minutes (per profile it runs under). The report lists every answer with the
-retrieved snippets the proxy added to its question and the lookups the model made in it, and
-gives their mean per profile. The eval's conversations are stored like any others, so point `up` at a
+retrieved snippets the proxy added to its question, the lookups the model made in it and its
+time to first token, and gives the snippets' and lookups' mean per profile. It also counts each
+profile's empty answers: the model thought, then ended its turn without writing anything. The eval's conversations are stored like any others, so point `up` at a
 config with its own `[store] path` to keep them out of your own.
 
 The recall runs written up in `docs/research/` used `eval-baseline.toml` and `eval-v2.toml`:

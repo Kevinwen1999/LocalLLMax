@@ -23,9 +23,10 @@ Needs `python -m localllmax up` running, with the same config. It:
 
 The report in evals/reports/ gives recall per profile, per fact type and per number of
 compactions the fact went through, alongside time to first token, cache-hit percentage and
-loop rate. It lists every answer with the retrieved snippets the proxy added to its question
-and the lookups the model made in it (read from the admin transcript view), and every miss
-with its question, correct answer and the answer given.
+loop rate, and each profile's empty answers. It lists every answer with the retrieved snippets
+the proxy added to its question, the lookups the model made in it (read from the admin
+transcript view) and its time to first token, and every miss with its question, correct
+answer and the answer given.
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ from evals.planted import PLANTED, Fact, Filler, PlantedConversation, filler_tex
 from evals.runtime import LogTail, Reply, mean_or_none, percent, read_reply, sse_events, utf8_console
 from localllmax.config import Config, load_config
 from localllmax.governor import LOOP_ENDED_LOG
+from localllmax.lookup import is_empty_answer
 
 LONGMEMEVAL_PATH = Path("data/longmemeval/longmemeval_s_cleaned.json")
 LONGMEMEVAL_TYPES = (
@@ -106,6 +108,11 @@ class Answer:
     correct: bool | None = None
     # What the proxy added for the question; None where it keeps no transcript (passthrough).
     added: AdditionCounts | None = None
+
+    @property
+    def empty(self) -> bool:
+        """An empty answer: the model thought, then ended of its own accord without writing anything."""
+        return is_empty_answer(as_echoed(self.reply), self.reply.finish_reason)
 
 
 @dataclass
@@ -423,6 +430,10 @@ def median_cell(values: list[float | None]) -> str:
     return f"{statistics.median(known):.2f}" if known else "-"
 
 
+def seconds_cell(value: float | None) -> str:
+    return "-" if value is None else f"{value:.2f}"
+
+
 def verdict_cell(correct: bool | None) -> str:
     return "-" if correct is None else "yes" if correct else "no"
 
@@ -494,13 +505,14 @@ def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
         "out each conversation's first turn. TTFT (LongMemEval questions) is over the questions asked after each "
         "history.",
         "",
-        "Snippets per answer: retrieved snippets the proxy added to the question; lookups per answer: "
-        "lookup tool calls in the answer (both means over the profile's answers).",
+        "Empty answers: answers in which the model thought, then ended its turn without writing anything "
+        "(over all the profile's answers). Snippets per answer: retrieved snippets the proxy added to the "
+        "question; lookups per answer: lookup tool calls in the answer (both means over the profile's answers).",
         "",
-        "| Profile | Planted facts | LongMemEval | Snippets per answer | Lookups per answer "
+        "| Profile | Planted facts | LongMemEval | Empty answers | Snippets per answer | Lookups per answer "
         "| TTFT median, planted turns (s) | TTFT median, LongMemEval questions (s) | Cache hit, turns 2+ "
         "| Loops ended |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for profile in profiles:
         conversations = evaluation.turns.get(profile, [])
@@ -511,6 +523,7 @@ def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
         out.append(
             f"| {profile} | {recall_cell([a for a in own if a.suite == 'planted'])} | "
             f"{recall_cell([a for a in own if a.suite == 'longmemeval'])} | "
+            f"{sum(a.empty for a in own)}/{len(own)} | "
             f"{mean_cell([a.snippets for a in added])} | {mean_cell([a.lookups for a in added])} | "
             f"{median_cell([r.ttft_s for r in replies])} | "
             f"{median_cell([a.reply.ttft_s for a in own if a.suite == 'longmemeval'])} | "
@@ -533,11 +546,12 @@ def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
     out += [
         "## Answers",
         "",
-        "| Profile | Suite | Source | Kind | Right | Snippets | Lookups |",
-        "|---|---|---|---|---|---|---|",
+        "| Profile | Suite | Source | Kind | Right | Snippets | Lookups | TTFT (s) |",
+        "|---|---|---|---|---|---|---|---|",
         *(
             f"| {a.profile} | {a.suite} | {a.source} | {a.kind} | {verdict_cell(a.correct)} | "
-            f"{count_cell(a.added.snippets if a.added else None)} | {count_cell(a.added.lookups if a.added else None)} |"
+            f"{count_cell(a.added.snippets if a.added else None)} | {count_cell(a.added.lookups if a.added else None)} | "
+            f"{seconds_cell(a.reply.ttft_s)} |"
             for a in answers
         ),
         "",
