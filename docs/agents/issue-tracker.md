@@ -32,7 +32,7 @@ Create a GitHub issue.
 
 ## When a skill says "fetch the relevant ticket"
 
-Read it as in **Read an issue** above.
+Read it as in **Read an issue** above. Then check each issue in its `Blocked by` line and its native blocked-by list (**Blocking** below). The ticket is **ready** only when every blocker is closed. If one is open, name it to the user and wait for their go-ahead before any work.
 
 ## Wayfinding operations
 

@@ -43,7 +43,8 @@ the checks instead: ruff, mypy (strict) and pytest, run by `.githooks/pre-commit
 ## Eval write-ups
 
 - A write-up in `docs/research/` that compares runs lists every difference between them: commit,
-  config, profiles, command. Each run's raw report and config can be traced back from it.
+  config, profiles, command. Each run's raw report and config can be traced back from it, and
+  so can any log a figure is read from, under a name no later run overwrites.
 - Its verdict rests only on results the write-up itself treats as real. A difference it calls
   run-to-run variation can't then count as evidence for the verdict.
 
