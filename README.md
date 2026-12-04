@@ -376,6 +376,26 @@ The recall runs written up in `docs/research/` used `eval-baseline.toml` and `ev
 `localllmax.toml` as it stood for the v1 baseline, each with its own store. Add a profile a new
 run needs to the config of the runs it compares with.
 
+## Benchmark prompts (real hardware)
+
+A fixed prompt from `evals/prompts/`, replayed a few times through the proxy, for comparing two
+settings' answers by hand. `hydropulse-launch.md` is a logistics plan (air and rail units, a
+budget and its reserve, a warehouse trace, a CFO email of 120–150 words, a retail update with
+banned topics) whose thinking a medium budget cuts. With `up` running:
+
+```powershell
+.\.venv\Scripts\python -m evals.benchmark                          # hydropulse-launch, passthrough, medium, 4 runs
+.\.venv\Scripts\python -m evals.benchmark --effort high --runs 2
+.\.venv\Scripts\python -m evals.benchmark --config eval-v2.toml --profile qwen3.8-managed --prompt evals/prompts/hydropulse-launch.md
+```
+
+`--config` must be the config `up` runs with. Through `evals.at_commit` (below), the benchmark runs only at a commit that has it and its prompts, that is from #63 on.
+
+Each run sends the prompt alone, streamed, as a harness would. The report gives each run's time
+to first token, the size of its thinking and answer, and whether the budget cut its thinking (at
+a line end or by the engine) or the loop detector ended it, then each run's whole thinking and
+answer. A prompt there is fixed once committed: change it, and earlier reports stop comparing.
+
 ## An eval at a past commit
 
 To compare with an earlier run on equal terms, run the eval with that run's code. Nothing may
@@ -386,6 +406,6 @@ of the commit, and stops it after:
 .\.venv\Scripts\python -m evals.at_commit 2e425ba --config eval-v2.toml recall --longmemeval 30 --longmemeval-profiles qwen3.8-managed
 ```
 
-Everything after `recall` or `runtime` goes to that eval. The config is this checkout's, so
+Everything after `recall`, `runtime` or `benchmark` goes to that eval. The config is this checkout's, so
 the engine, models, store and logs are this checkout's files too. The report is copied to
 `evals/reports/`, and `up`'s own output goes to `logs/up-at-commit.log`.

@@ -1,6 +1,6 @@
 """Run a hardware eval at a past commit, such as the commit an earlier run used, so the two compare.
 
-    python -m evals.at_commit <commit> [--config localllmax.toml] recall|runtime [eval options]
+    python -m evals.at_commit <commit> [--config localllmax.toml] recall|runtime|benchmark [eval options]
 
 Start it from this checkout with nothing serving on the config's proxy port; it brings up its own.
 
@@ -123,7 +123,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="evals.at_commit")
     parser.add_argument("commit", help="the commit whose code runs, such as an earlier run's")
     parser.add_argument("--config", type=Path, default=Path("localllmax.toml"), help="this checkout's config")
-    parser.add_argument("eval", choices=["recall", "runtime"])
+    parser.add_argument("eval", choices=["recall", "runtime", "benchmark"])
     parser.add_argument("eval_args", nargs=argparse.REMAINDER, help="passed to the eval as they are")
     args = parser.parse_args()
 
