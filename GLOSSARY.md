@@ -135,5 +135,5 @@ The part of a reply's output cap kept for the answer when thinking is on. The re
 _Avoid_: answer budget, reserve
 
 **Thinking governor**:
-The part of the proxy that sets each request's thinking level and ends thinking early when the reasoning starts repeating itself.
+The part of the proxy that sets each request's thinking level and ends thinking early: when the reasoning starts repeating itself, and, on a streamed reply, at the first line end once the reasoning budget is spent.
 _Avoid_: reasoning controller, think limiter

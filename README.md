@@ -79,8 +79,10 @@ token it is generating when the call arrives, so the budget message usually foll
 line's first token (`…PRIME\n73 Considering the limited time…`). The engine may think up to
 `line_end_wait_tokens` (default 200) past the budget, and cuts it there if no line has ended;
 that wait never comes out of the answer room. A reply that isn't streamed is cut at the budget,
-as is every reply with `line_end_wait_tokens = 0`. The proxy logs each cut as `thinking budget
-reached`, ending `cut=line_end` or `cut=engine`.
+as is every reply with `line_end_wait_tokens = 0`. In a managed reply with lookups, a round that
+starts with the budget already spent gets no wait. The proxy logs each cut as `thinking budget
+reached`, ending `cut=line_end` or `cut=engine`. If the engine refuses to end the thinking, the
+proxy logs a warning and leaves the cut to the engine.
 
 The model is also told its level, in its chat template's words: `[thinking.template_effort]`
 names each level's `reasoning_effort` for the template. For Qwen3.8 that is `low` → `low` ("keep

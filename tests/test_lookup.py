@@ -725,6 +725,26 @@ async def test_past_the_budget_a_lookup_round_s_thinking_ends_at_its_first_line_
     assert engine.control_calls == [{"id": "chatcmpl-r2", "action": "reasoning_end"}]
 
 
+async def test_a_round_that_starts_past_the_budget_gets_no_wait_for_a_line_end(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    # The first round thinks twelve tokens of a ten-token budget, ending its thinking at a line end.
+    config = LOOKUP_CONFIG + "\n[thinking.levels]\nlow = 10\n"
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=config) as proxy:
+        history = [*await compacted(proxy, engine, worker), ASK_AGAIN]
+        engine.reply_stream([
+            *(engine_event({"reasoning_content": f"a{k}{chr(10) if k == 12 else ' '}"}) for k in range(1, 13)),
+            *call_deltas("call_lookup_1", LOOKUP, {"query": "relay port"}),
+            engine_event(finish="tool_calls", tokens=usage(100, 12)),
+        ])
+        engine.reply_stream(ANSWER_ROUND)
+
+        await send(proxy, None, history, stream=True, reasoning_effort="low")
+
+    # The overshoot is spent like the rest: the next round may think a token, as without the wait.
+    assert engine.requests[-1]["reasoning_budget_tokens"] == 1
+
+
 @pytest.mark.parametrize("stream", [False, True])
 async def test_a_later_round_asks_only_for_what_the_output_cap_has_left(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer, stream: bool

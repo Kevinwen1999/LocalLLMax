@@ -12,6 +12,7 @@ from typing import Any
 from localllmax.config import (
     QWEN_NON_THINKING_SAMPLING,
     QWEN_THINKING_SAMPLING,
+    AnswerRoom,
     Profile,
     ThinkingSettings,
 )
@@ -24,6 +25,11 @@ log = logging.getLogger("localllmax.governor")
 LOOP_ENDED_LOG = "thinking loop detected; ending thinking"
 BUDGET_REACHED_LOG = "thinking budget reached"
 BUDGET_SHRUNK_LOG = "reasoning budget shrunk to leave room for the answer within the output cap"
+
+# How much of the reasoning budget a stream's reasoning events must reach before its line ends
+# are counted with the engine's tokenizer. Events run a little under tokens (about 4% at
+# b12835), so half the budget starts counting well before the budget is near.
+LINE_END_COUNTING_FROM = 0.5
 
 # The values a harness may send in OpenAI's `reasoning_effort` field, mapped to thinking levels.
 REASONING_EFFORT_TO_LEVEL: dict[str, str] = {
@@ -139,16 +145,16 @@ def _engine_fields(
             )
     sampling = {**(QWEN_THINKING_SAMPLING if budget else QWEN_NON_THINKING_SAMPLING), **profile.sampling_overrides}
     thinking_fields: dict[str, Any]
-    wait = 0
+    line_end_wait = 0
     if budget:
-        if body.get("stream"):
-            # The proxy ends a stream's thinking at a line end past the budget (ThinkingWatcher):
-            # the engine's own cut comes later, but never into the answer room.
-            wait = thinking.line_end_wait_tokens
-            if cap is not None:
-                wait = max(0, thinking.answer_room.budget_within(budget + wait, cap) - budget)
+        # The proxy ends a stream's thinking at a line end past the budget (ThinkingWatcher), so
+        # the engine's own cut comes later on a stream.
+        limit = _engine_thinking_limit(
+            budget, thinking.line_end_wait_tokens if body.get("stream") else 0, thinking.answer_room, cap
+        )
+        line_end_wait = max(0, limit - budget)
         thinking_fields = {
-            "reasoning_budget_tokens": budget + wait,
+            "reasoning_budget_tokens": budget + line_end_wait,
             "reasoning_budget_message": thinking.budget_message,
         }
         # The template writes the level it is told into the system message (ADR 0009).
@@ -162,7 +168,14 @@ def _engine_fields(
             thinking_fields["reasoning_control"] = True
     else:
         thinking_fields = {"chat_template_kwargs": _template_settings(body, {"enable_thinking": False})}
-    return _EngineFields(budget, wait, sampling, thinking_fields)
+    return _EngineFields(budget, line_end_wait, sampling, thinking_fields)
+
+
+def _engine_thinking_limit(budget: int, line_end_wait: int, answer_room: AnswerRoom, cap: int | None) -> int:
+    """How far the engine may think before cutting the thinking itself: the reasoning budget plus
+    the wait for a line end, the wait never taken from the answer room within `cap`."""
+    limit = budget + line_end_wait
+    return limit if cap is None else max(budget, answer_room.budget_within(limit, cap))
 
 
 def _template_settings(body: dict[str, Any], governor: dict[str, Any]) -> dict[str, Any]:
@@ -272,9 +285,10 @@ class RoundLimits:
     ) -> None:
         self._answer_room = thinking.answer_room
         self._cap = prepared.output_cap
-        # What the engine may think in all, the wait for a line end included: the reply's
-        # thinking is ended at a line end past the budget in whichever round reaches it.
-        self._budget = prepared.budget_tokens + prepared.line_end_wait_tokens
+        self._budget = prepared.budget_tokens
+        # A round that starts within the budget may think on past it while the proxy waits for a
+        # line end; one that starts past it has spent the wait already, like the rest.
+        self._line_end_wait = prepared.line_end_wait_tokens
         self._count_tokens = count_tokens
         self._generated = 0
         self._reasoned = 0
@@ -305,10 +319,9 @@ class RoundLimits:
             fields.update({field: left for field in CHAT_COMPLETIONS_CAP_FIELDS if field in body})
         if "reasoning_budget_tokens" in body:
             budget = max(0, self._budget - self._reasoned)
-            if left is not None:
-                budget = self._answer_room.budget_within(budget, left)
+            wait = self._line_end_wait if budget else 0
             # A spent budget still asks for one token: what the engine does with 0 isn't pinned down.
-            fields["reasoning_budget_tokens"] = max(1, budget)
+            fields["reasoning_budget_tokens"] = max(1, _engine_thinking_limit(budget, wait, self._answer_room, left))
         return fields
 
 
@@ -340,8 +353,10 @@ class ThinkingWatcher:
         self._uncounted_events = 0
         # Reasoning events, about a token each: an estimate that runs low, so only a gate.
         self._reasoning_events = 0
-        # Thinking was ended at a line end in the round now generating.
-        self._landed = False
+        # The round now generating has been asked to end its thinking at a line end, and the
+        # engine took the request.
+        self._line_end_asked = False
+        self._ended_at_line_end = False
         self.completion_id: str | None = None
 
     async def observe(self, event: dict[str, Any]) -> bool:
@@ -364,19 +379,24 @@ class ThinkingWatcher:
         self._reasoning_events += 1
         self._uncounted_events += 1
         self._uncounted += reasoning
-        if self._landed or not self._prepared.line_end_wait_tokens or "\n" not in reasoning:
+        if self._line_end_asked or not self._prepared.line_end_wait_tokens or "\n" not in reasoning:
             return False
-        if self._reasoning_events < self._prepared.budget_tokens / 2:
+        if self._reasoning_events < self._prepared.budget_tokens * LINE_END_COUNTING_FROM:
             return False  # far from the budget: counted at a later line end, all at once
         # Decided without waiting on the tokenizer: the engine goes on generating meanwhile, and
         # the thinking should end right after this line end. The reasoning is counted exactly
         # through the last line end checked, plus about a token per event since.
         if self._counted_tokens + self._uncounted_events >= self._prepared.budget_tokens:
-            self._landed = True
+            self._line_end_asked = self._ended_at_line_end = True
             return True
         text, self._uncounted, self._uncounted_events = self._uncounted, "", 0
         self._counted_tokens += await self._count_tokens(text) or estimated_tokens(text)
         return False
+
+    def end_refused(self) -> None:
+        """The engine refused to end the thinking it was asked to: the cut, when it comes, is the
+        engine's own. Not asked again in this round."""
+        self._ended_at_line_end = False
 
     def observe_completion(self, payload: dict[str, Any]) -> None:
         """Take a whole non-streamed reply. Only the budget can be noticed: it's too late to end a loop."""
@@ -388,14 +408,13 @@ class ThinkingWatcher:
         # The generation now running: across a reply's lookup rounds, the latest round's.
         now = completion_id(payload) or self.completion_id
         if now != self.completion_id:
-            # A new round, whose thinking the engine ends only at its own limit: past the budget,
-            # it ends at its first line end too.
-            self._landed = False
-        if now != self.completion_id and self._loop_ended:
-            # A loop ended in an earlier round: the new round is watched afresh, so a loop in it
-            # is ended too, and the ended one's repeats don't count against it.
-            self._loop_ended = False
-            self._window = ""
+            # A new round, watched afresh: past the budget its thinking ends at a line end too.
+            self._line_end_asked = self._ended_at_line_end = False
+            if self._loop_ended:
+                # A loop ended in an earlier round: a loop in this one is ended too, and the
+                # ended one's repeats don't count against it.
+                self._loop_ended = False
+                self._window = ""
         self.completion_id = now
 
     def _add_reasoning(self, text: str) -> None:
@@ -408,7 +427,7 @@ class ThinkingWatcher:
             self._budget_reported = True
             # Where the thinking was ended: at the line end the proxy waited for, or by the engine
             # at its own limit (the budget, plus the wait on a stream).
-            self._log_intervention(BUDGET_REACHED_LOG, cut="line_end" if self._landed else "engine")
+            self._log_intervention(BUDGET_REACHED_LOG, cut="line_end" if self._ended_at_line_end else "engine")
 
     def _looping(self) -> bool:
         detector = self._settings.loop_detector
@@ -416,7 +435,7 @@ class ThinkingWatcher:
             return False
         return self._window.count(self._window[-detector.run_chars :]) >= detector.repeats
 
-    def _log_intervention(self, what: str, **detail: str) -> None:
+    def _log_intervention(self, what: str, cut: str | None = None) -> None:
         # Token counts arrive at the end of the reply; the usage log line for the same
         # completion id carries them.
         log.info(
@@ -427,6 +446,6 @@ class ThinkingWatcher:
             self._prepared.level,
             self._prepared.budget_tokens,
             self._reasoning_chars,
-            "".join(f" {key}={value}" for key, value in detail.items()),
+            "" if cut is None else f" cut={cut}",
         )
 

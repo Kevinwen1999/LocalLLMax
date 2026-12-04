@@ -291,6 +291,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         decoder = SseDecoder()
 
         async def end_thinking(completion_id: str | None) -> None:
+            """Ask the engine to end the thinking now; tell the thinking governor if it won't."""
             # One control endpoint serves both APIs: it finds the generation by completion id.
             try:
                 control = await client.post(
@@ -299,14 +300,22 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 )
             except httpx.TransportError as exc:
                 log.warning("could not end thinking for completion %s: %s", completion_id, exc)
+                watcher.end_refused()
                 return
-            if control.status_code != 200:
+            # b12835 refuses with HTTP 200 and `success: false` (no such generation, or one sent
+            # without `reasoning_control`), and with an error status for a malformed call.
+            try:
+                taken = control.status_code == 200 and control.json().get("success") is True
+            except ValueError:
+                taken = False
+            if not taken:
                 log.warning(
                     "engine refused to end thinking for completion %s: HTTP %d %s",
                     completion_id,
                     control.status_code,
                     control.text[:200],
                 )
+                watcher.end_refused()
 
         async def relay() -> AsyncIterator[bytes]:
             """A passthrough reply, as the engine streams it."""
