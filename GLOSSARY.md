@@ -43,7 +43,7 @@ A single hand-editable block of facts about the user that reaches the model in e
 _Avoid_: profile (that word means something else here), about-me, persona
 
 **Compaction**:
-The occasional event in a managed conversation where the oldest turns leave the model's view, are folded into the conversation's summary and core memory, and lose their thinking. When the worker can't fold them usefully, they leave the view all the same and the summary and core memory stay as they were. It is the only time the stable start of the prompt changes.
+The occasional event in a managed conversation where the oldest turns leave the model's view, are folded into the conversation's summary and core memory, and lose their thinking. When the worker can't fold them usefully, they leave the view all the same and the summary and core memory stay as they were. Apart from a change of thinking level, it is the only time the stable start of the prompt changes.
 _Avoid_: eviction (one part of compaction), cleanup, truncation
 
 **Transcript**:
@@ -115,12 +115,16 @@ _Avoid_: for retrieval or the lookup tool
 ## Thinking
 
 **Thinking level**:
-How much the model may reason before answering: off, or a named budget such as low, medium or high. Each profile sets a default, and a harness may override it.
+How much the model may reason before answering: off, or a named budget such as low, medium or high. The model is told the level as well as held to it, in the words its own chat template has for that much effort. Each profile sets a default, and a harness may override it.
 _Avoid_: reasoning mode, effort (except when naming a harness field: `reasoning_effort`, `output_config.effort`)
 
 **Reasoning budget**:
-The most thinking tokens a thinking level allows in one reply, shrunk when the output cap leaves less than that beside the answer room. When it runs out, the model is nudged to stop thinking and answer.
+The most thinking tokens a thinking level allows in one reply, shrunk when the output cap leaves less than that beside the answer room. When it runs out, the model is given the budget message.
 _Avoid_: thinking limit, max reasoning
+
+**Budget message**:
+The words written into the model's thinking, in its own voice, when the proxy ends that thinking early, because the reasoning budget ran out or the reasoning started repeating itself. The thinking closes after them and the model answers.
+_Avoid_: nudge (that word is avoided for the answer retry), cutoff text, stop phrase
 
 **Output cap**:
 The most tokens a harness lets one reply have (`max_tokens`, or `max_completion_tokens` on Chat Completions), thinking included.
