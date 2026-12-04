@@ -64,6 +64,8 @@ class FakeLlamaServer:
     paths: list[str] = field(default_factory=list)
     control_calls: list[dict[str, Any]] = field(default_factory=list)
     control_status: int = 200
+    # False: a control call finds no generation running under its id, as when it came too late.
+    control_live: bool = True
     # Each /apply-template request, in order: how the proxy had a prompt rendered to count it.
     template_requests: list[dict[str, Any]] = field(default_factory=list)
     # 503 is what llama-server answers on /health while it loads the model.
@@ -199,8 +201,19 @@ class FakeLlamaServer:
         return vector
 
     async def _control(self, request: Request) -> Response:
+        """llama-server b12835's control endpoint (tools/server/server-context.cpp): a call it can't
+        act on is answered HTTP 200 with `success: false`, as for a generation sent without
+        `reasoning_control` or one no longer running (`control_live = False`)."""
         self.control_calls.append(await request.json())
-        return JSONResponse({"success": self.control_status == 200}, status_code=self.control_status)
+        if self.control_status != 200:
+            return JSONResponse({"success": False}, status_code=self.control_status)
+        latest = self.requests[-1] if self.requests else {}
+        armed = latest.get("reasoning_control") or (latest.get("extra_params") or {}).get("reasoning_control")
+        if not armed:
+            return JSONResponse({"success": False, "message": "reasoning control not enabled for this completion"})
+        if not self.control_live:
+            return JSONResponse({"success": False, "message": "no active completion for this id"})
+        return JSONResponse({"success": True})
 
     async def _generate(self, request: Request) -> Response:
         self.requests.append(await request.json())

@@ -153,3 +153,12 @@ def test_a_template_effort_table_that_cant_apply_is_refused(tmp_path: Path, tabl
 
     with pytest.raises(ValueError, match=message):
         load_config(config_file)
+
+
+@pytest.mark.parametrize("value", ["-1", "1.5", "true"])
+def test_a_line_end_wait_that_isn_t_a_whole_number_of_tokens_is_refused(tmp_path: Path, value: str) -> None:
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(BASE_CONFIG + f"\n[thinking]\nline_end_wait_tokens = {value}\n")
+
+    with pytest.raises(ValueError, match="line_end_wait_tokens"):
+        load_config(config_file)

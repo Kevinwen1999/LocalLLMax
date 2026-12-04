@@ -85,6 +85,9 @@ class ThinkingSettings:
     budget_message: str
     loop_detector: LoopDetectorSettings
     answer_room: AnswerRoom
+    # On a streamed reply, how many tokens past the reasoning budget the proxy waits for a line
+    # end to end the thinking at, before the engine cuts it wherever it is. 0: cut at the budget.
+    line_end_wait_tokens: int = 200
 
 # Passthrough: the harness's history reaches the model as sent. Managed: the proxy keeps the
 # conversation and builds each prompt from its transcript.
@@ -318,7 +321,15 @@ def _parse_thinking(raw: dict[str, Any]) -> ThinkingSettings:
         budget_message=raw.get("budget_message", DEFAULT_BUDGET_MESSAGE).rstrip(),
         loop_detector=LoopDetectorSettings(**raw.get("loop_detector", {})),
         answer_room=_parse_answer_room(raw),
+        line_end_wait_tokens=_parse_line_end_wait(raw),
     )
+
+
+def _parse_line_end_wait(raw: dict[str, Any]) -> int:
+    value = raw.get("line_end_wait_tokens", ThinkingSettings.line_end_wait_tokens)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"thinking.line_end_wait_tokens must be a whole number of tokens, 0 or more, not {value!r}")
+    return value
 
 
 def _parse_template_effort(raw: dict[str, Any] | None, levels: dict[str, int]) -> dict[str, str]:

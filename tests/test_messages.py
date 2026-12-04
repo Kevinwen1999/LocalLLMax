@@ -149,7 +149,8 @@ async def test_the_engine_receives_the_harness_request_plus_governor_and_sampler
             "seed": 7,
             "min_p": 0.0,
             "presence_penalty": 0.0,
-            "reasoning_budget_tokens": 4096,
+            # Streamed: the engine may think on while the proxy waits for a line end.
+            "reasoning_budget_tokens": 4096 + 200,
             "reasoning_budget_message": BUDGET_MESSAGE,
             "reasoning_control": True,
         },

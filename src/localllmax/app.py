@@ -235,7 +235,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         upstream_request = client.build_request("POST", f"{upstream_url}{api.path}", json=upstream_body)
         usage = UsageWatcher(profile.name, prepared)
         # One watcher for the whole reply: the loop detector and the budget log span its rounds.
-        watcher = ThinkingWatcher(config.thinking, profile.name, prepared)
+        watcher = ThinkingWatcher(config.thinking, profile.name, prepared, count_tokens)
 
         def observe_whole(payload: dict[str, Any]) -> None:
             if prepared.thinking_on:
@@ -291,6 +291,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         decoder = SseDecoder()
 
         async def end_thinking(completion_id: str | None) -> None:
+            """Ask the engine to end the thinking now; tell the thinking governor if it won't."""
             # One control endpoint serves both APIs: it finds the generation by completion id.
             try:
                 control = await client.post(
@@ -299,14 +300,22 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 )
             except httpx.TransportError as exc:
                 log.warning("could not end thinking for completion %s: %s", completion_id, exc)
+                watcher.end_refused()
                 return
-            if control.status_code != 200:
+            # b12835 refuses with HTTP 200 and `success: false` (no such generation, or one sent
+            # without `reasoning_control`), and with an error status for a malformed call.
+            try:
+                taken = control.status_code == 200 and control.json().get("success") is True
+            except ValueError:
+                taken = False
+            if not taken:
                 log.warning(
                     "engine refused to end thinking for completion %s: HTTP %d %s",
                     completion_id,
                     control.status_code,
                     control.text[:200],
                 )
+                watcher.end_refused()
 
         async def relay() -> AsyncIterator[bytes]:
             """A passthrough reply, as the engine streams it."""
@@ -315,7 +324,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                     for event in decoder.feed(data):
                         usage.observe(event)
                         hold.completion_id = usage.completion_id
-                        if prepared.thinking_on and watcher.observe(event):
+                        if prepared.thinking_on and await watcher.observe(event):
                             await end_thinking(watcher.completion_id)
                     yield data
             finally:
@@ -329,7 +338,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             generation now running for requests waiting behind it, and the thinking governor
             watches the reasoning across rounds, ending thinking in whichever round loops."""
             hold.completion_id = event.get("id") or hold.completion_id
-            if prepared.thinking_on and watcher.observe(event):
+            if prepared.thinking_on and await watcher.observe(event):
                 await end_thinking(watcher.completion_id)
 
         async def open_round(round_body: dict[str, Any]) -> httpx.Response:
