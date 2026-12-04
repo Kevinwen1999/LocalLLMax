@@ -78,7 +78,8 @@ names each level's `reasoning_effort` for the template. For Qwen3.8 that is `low
 your thinking brief"), `medium` → `medium` (no instruction), `high` → `xhigh` ("think carefully…
 consider plausible alternatives"). Left unset, the template would tell every level `xhigh`'s
 words. A table you configure replaces this one whole, and a level it leaves out is left to the
-template. The template writes the instruction at the very start of the prompt, so changing the
+template. A `reasoning_effort` a harness puts in its own `chat_template_kwargs` is dropped: only
+the level tells the template (ADR 0009). The template writes the instruction at the very start of the prompt, so changing the
 level partway through a conversation reprocesses the whole prompt once; a level held for the
 conversation costs nothing.
 

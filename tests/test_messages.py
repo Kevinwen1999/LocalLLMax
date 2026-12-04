@@ -204,6 +204,7 @@ async def test_harness_thinking_level_overrides_the_profile_default(
     assert sent["extra_params"]["reasoning_budget_tokens"] == budget
     # Forwarded, these would become the engine's own budget or reasoning_effort.
     assert "reasoning_effort" not in sent
+    assert "output_config" not in sent
 
 
 @pytest.mark.parametrize(
@@ -214,7 +215,7 @@ async def test_harness_thinking_level_overrides_the_profile_default(
         ({"thinking": {"type": "enabled", "budget_tokens": 10000}}, "xhigh"),
     ],
 )
-async def test_the_model_is_told_its_thinking_level_in_its_chat_templates_words(
+async def test_a_messages_request_tells_the_model_its_thinking_level_in_its_chat_templates_words(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, override: dict[str, Any], template_effort: str
 ) -> None:
     engine.reply_json(MESSAGE)
@@ -233,7 +234,6 @@ async def test_the_model_is_told_its_thinking_level_in_its_chat_templates_words(
     [sent] = engine.requests
     # At the top level, where the engine's Messages endpoint reads it.
     assert sent["chat_template_kwargs"] == {"preserve_thinking": True, "reasoning_effort": template_effort}
-    assert "output_config" not in sent
 
 
 async def test_thinking_disabled_turns_thinking_off_with_non_thinking_samplers(

@@ -56,7 +56,7 @@ async def test_harness_reasoning_effort_overrides_the_profile_level(
 @pytest.mark.parametrize(
     ("level", "template_effort"), [("low", "low"), ("medium", "medium"), ("high", "xhigh")]
 )
-async def test_the_model_is_told_its_thinking_level_in_its_chat_templates_words(
+async def test_a_chat_completions_request_tells_the_model_its_thinking_level_in_its_chat_templates_words(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, level: str, template_effort: str
 ) -> None:
     engine.reply_json(COMPLETION)
@@ -72,8 +72,7 @@ async def test_the_model_is_told_its_thinking_level_in_its_chat_templates_words(
     )
 
     [sent] = engine.requests
-    # Qwen3.8's template writes low's and xhigh's instructions into the system message, and
-    # none for medium; left unset it would tell every level xhigh's "think carefully".
+    # The default table (ADR 0009).
     assert sent["chat_template_kwargs"] == {"preserve_thinking": True, "reasoning_effort": template_effort}
 
 
@@ -502,19 +501,46 @@ async def test_thinking_levels_come_from_config(tmp_path: Path, engine: FakeLlam
     assert sent["reasoning_budget_tokens"] == 9000
 
 
-@pytest.mark.parametrize(("level", "template_effort"), [("low", None), ("medium", None), ("high", "max")])
+@pytest.mark.parametrize(("level", "template_effort"), [("low", None), ("medium", None), ("high", "xhigh")])
 async def test_a_configured_template_effort_table_replaces_the_default_one(
     tmp_path: Path, engine: FakeLlamaServer, level: str, template_effort: str | None
 ) -> None:
-    # Another model's template, which knows only one effort name: the levels it doesn't list
-    # are left to the template, not told Qwen3.8's names.
-    config = BASE_CONFIG + '\n[thinking.template_effort]\nhigh = "max"\n'
+    # A table naming only high: the levels it leaves out are left to the template, not told
+    # the default table's names.
+    config = BASE_CONFIG + '\n[thinking.template_effort]\nhigh = "xhigh"\n'
     engine.reply_json(COMPLETION)
 
     async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=config) as proxy:
-        await proxy.post(
+        response = await proxy.post(
             "/v1/chat/completions", json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "reasoning_effort": level}
         )
 
+    assert response.status_code == 200
     [sent] = engine.requests
     assert sent.get("chat_template_kwargs", {}).get("reasoning_effort") == template_effort
+
+
+@pytest.mark.parametrize(("level", "template_effort"), [("low", None), ("high", "xhigh")])
+async def test_a_harness_can_t_tell_the_template_an_effort_of_its_own(
+    tmp_path: Path, engine: FakeLlamaServer, level: str, template_effort: str | None
+) -> None:
+    # The governor alone tells the model its level: a level the table leaves out is left to
+    # the template, whatever the harness put in its own template settings.
+    config = BASE_CONFIG + '\n[thinking.template_effort]\nhigh = "xhigh"\n'
+    engine.reply_json(COMPLETION)
+
+    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=config) as proxy:
+        response = await proxy.post(
+            "/v1/chat/completions",
+            json={
+                "model": "qwen3.8-passthrough",
+                "messages": MESSAGES,
+                "reasoning_effort": level,
+                "chat_template_kwargs": {"preserve_thinking": True, "reasoning_effort": "low"},
+            },
+        )
+
+    assert response.status_code == 200
+    [sent] = engine.requests
+    told = {} if template_effort is None else {"reasoning_effort": template_effort}
+    assert sent["chat_template_kwargs"] == {"preserve_thinking": True, **told}

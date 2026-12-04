@@ -127,10 +127,8 @@ medium = 4096
 high = 12288
 
 # Each thinking level's name in the model's chat template (its `reasoning_effort`), so the model
-# is told its level as well as held to it. Qwen3.8's template knows low, medium and xhigh; left
-# unset, it tells every level xhigh's "think carefully". This table replaces the default whole: a
-# level left out is left to the template. A level change rewrites the start of the prompt, so it
-# reprocesses the whole prompt once.
+# is told its level as well as held to it (README "Thinking levels", ADR 0009). This table
+# replaces the default whole: a level left out is left to the template.
 [thinking.template_effort]
 low = "low"
 medium = "medium"

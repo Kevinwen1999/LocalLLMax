@@ -30,12 +30,10 @@ QWEN_NON_THINKING_SAMPLING: dict[str, float | int] = {
 # Thinking levels and their reasoning budgets in tokens. A budget of 0 turns thinking off.
 DEFAULT_THINKING_LEVELS: dict[str, int] = {"off": 0, "low": 1024, "medium": 4096, "high": 12288}
 DEFAULT_THINKING_LEVEL = "medium"
-# What each thinking level is called in the model's chat template (its `reasoning_effort`), so
-# the model is told its level as well as held to it. Qwen3.8's template knows low, medium and
-# xhigh, and writes low's and xhigh's instructions into the system message; unset, it tells
-# every level xhigh's "think carefully". A level with no entry is left to the template.
+# Each thinking level's name in Qwen3.8's chat template, so the model is told its level as well
+# as held to it (ADR 0009). A level with no entry is left to the template.
 DEFAULT_TEMPLATE_EFFORT: dict[str, str] = {"low": "low", "medium": "medium", "high": "xhigh"}
-# The nudge Qwen documents for ending thinking early, reshaped so the next turn stays cached
+# The budget message Qwen documents for ending thinking early, reshaped so the next turn stays cached
 # (runtime eval, 2026-11-28). The engine tokenizes this message on its own, while the next
 # turn re-tokenizes the whole re-rendered history, so its edges must tokenize the same both
 # ways: a leading space (Qwen's "\n\n" merges with a newline or space the reasoning was cut

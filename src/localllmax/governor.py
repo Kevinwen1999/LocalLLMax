@@ -137,21 +137,25 @@ def _engine_fields(
     thinking_fields: dict[str, Any]
     if budget:
         thinking_fields = {"reasoning_budget_tokens": budget, "reasoning_budget_message": thinking.budget_message}
-        if effort := thinking.template_effort.get(level):
-            # Rendered into the system message: a level change changes the prompt's stable start.
-            thinking_fields["chat_template_kwargs"] = {
-                **(body.get("chat_template_kwargs") or {}),
-                "reasoning_effort": effort,
-            }
+        # The template writes the level it is told into the system message (ADR 0009).
+        effort = thinking.template_effort.get(level)
+        if effort or "chat_template_kwargs" in body:
+            told = {"reasoning_effort": effort} if effort else {}
+            thinking_fields["chat_template_kwargs"] = _template_settings(body, told)
         if body.get("stream"):
             # The loop detector ends thinking through the engine's control endpoint, which
             # only works while the proxy is reading a stream.
             thinking_fields["reasoning_control"] = True
     else:
-        thinking_fields = {
-            "chat_template_kwargs": {**(body.get("chat_template_kwargs") or {}), "enable_thinking": False}
-        }
+        thinking_fields = {"chat_template_kwargs": _template_settings(body, {"enable_thinking": False})}
     return _EngineFields(budget, sampling, thinking_fields)
+
+
+def _template_settings(body: dict[str, Any], governor: dict[str, Any]) -> dict[str, Any]:
+    """The harness's `chat_template_kwargs` with the governor's on top. A `reasoning_effort` of the
+    harness's own is dropped: the governor alone tells the template the thinking level."""
+    harness = body.get("chat_template_kwargs") or {}
+    return {**{k: v for k, v in harness.items() if k != "reasoning_effort"}, **governor}
 
 
 def prepare_request(profile: Profile, thinking: ThinkingSettings, body: dict[str, Any]) -> PreparedRequest:
@@ -161,9 +165,9 @@ def prepare_request(profile: Profile, thinking: ThinkingSettings, body: dict[str
     reasoning budget, plus the level's name in the chat template (`template_effort`), or as
     `enable_thinking: false` when off. With an output cap, the budget shrinks to leave the
     answer room within it; the cap itself is sent as is. The harness's `reasoning_effort` is
-    consumed here, not forwarded: the Qwen3.8 template rejects most of its values. The
-    template writes the level it is told into the system message, so a change of level
-    reprocesses the whole prompt once (ADR 0002); a level held for a conversation costs nothing.
+    consumed here, not forwarded: the Qwen3.8 template rejects most of its values, and the
+    governor alone tells it the level. The template writes that level into the system message,
+    so a change of level reprocesses the whole prompt once (ADR 0009).
     The model name maps to the engine's. Nothing else changes.
     """
     level = _reasoning_effort_level(body) or profile.default_thinking_level

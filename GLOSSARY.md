@@ -116,7 +116,7 @@ _Avoid_: for retrieval or the lookup tool
 
 **Thinking level**:
 How much the model may reason before answering: off, or a named budget such as low, medium or high. The model is told the level as well as held to it, in the words its own chat template has for that much effort. Each profile sets a default, and a harness may override it.
-_Avoid_: reasoning mode, effort (except when naming a harness field: `reasoning_effort`, `output_config.effort`)
+_Avoid_: reasoning mode, effort (except when naming a field: the harness's `reasoning_effort` and `output_config.effort`, or the chat template's `reasoning_effort`, which `template_effort` sets)
 
 **Reasoning budget**:
 The most thinking tokens a thinking level allows in one reply, shrunk when the output cap leaves less than that beside the answer room. When it runs out, the model is given the budget message.
