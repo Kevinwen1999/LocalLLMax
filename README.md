@@ -407,5 +407,9 @@ of the commit, and stops it after:
 ```
 
 Everything after `recall`, `runtime` or `benchmark` goes to that eval. The config is this checkout's, so
-the engine, models, store and logs are this checkout's files too. The report is copied to
-`evals/reports/`, and `up`'s own output goes to `logs/up-at-commit.log`.
+the engine, models, store and logs are this checkout's files too.
+
+- **The report:** the one the eval wrote is copied to `evals/reports/`. Reports committed at the commit are not, so a report corrected since isn't overwritten.
+- **`up`'s own output:** it goes to a log of the run's own, `logs/up-<commit>-<time>.log`, which no later run overwrites. The run prints its path at the start and the end.
+- **Cleanup:** a run stopped too hard for its cleanup to run (a shutdown, a killed task) leaves its worktree in `%TEMP%\localllmax-at-*`. The next run removes it first. It unlinks the LongMemEval data before removing anything, and stops, deleting nothing, if a real directory sits where the link should be.
+- **One run at a time:** that cleanup would take a running one's worktree. A run refuses to start while a proxy answers on the config's port.
