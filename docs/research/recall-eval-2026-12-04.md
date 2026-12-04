@@ -22,7 +22,7 @@ This is the run that sets the new recall baseline (ticket #62). It ran after bot
   - The report gives the config's absolute path, because `at_commit` passes it that way.
 - **Config:** the same `eval-v2.toml`, unchanged since it was committed in `d219e4a`.
   - It has a `qwen3.8-managed-retrieval` profile, added for #53, which this run doesn't use.
-  - Its `[thinking]` sets neither `template_effort` nor `line_end_wait_tokens`, so the code's defaults apply: the effort table above and a 200-token wait. These are the same as in `localllmax.toml`.
+  - Its `[thinking]` sets neither `template_effort` nor `line_end_wait_tokens`, so the code's defaults apply: the `template_effort` table above and a 200-token wait. These are the same as in `localllmax.toml`.
 - **Store:** the same `data/eval-v2.db`.
   - It also holds v2's conversations, the retrieval-only run's and the interrupted attempt's (below).
   - Each run's conversations carry its run id (here `20261204-034746`), and retrieval searches only the conversation it serves.
@@ -41,13 +41,18 @@ This is the run that sets the new recall baseline (ticket #62). It ran after bot
   - **The worker did more:** 1,421 requests against 1,376, and 32 second folds against 25.
   - **Cause, not confirmed:** compaction's code is unchanged, so the likely cause is variation in the worker's sampled output.
 - **Raw report:** `evals/reports/recall-20261204-034746.md`. Unlike the earlier runs' reports, it is committed, as #62 asks. v2's is `evals/reports/recall-20261202-024535.md` (gitignored). Its report has no empty-answer or per-answer TTFT columns, so v2's empty answers come from its write-up.
+- **Logs:** the budget cuts, token totals, compaction counts and the question-by-question cache figures below come from each run's `up` log. That log holds the proxy's log lines, including its usage lines.
+  - This run's log is `logs/recall-20261204-034746-up.log`, copied from `logs/up-at-commit.log`, which the next `at_commit` run overwrites. Its eval output is `logs/recall-20261204-034746-run.out`.
+  - v2's are `logs/eval-v2-up.out` and `logs/eval-v2-run.out`.
+  - All are gitignored.
+- **Fact placement:** where compactions fall depends on the worker's sampled output, so the planted facts sat at different depths in each run (table below).
 
 ## Summary
 
 | | v2 | This run | Treated as |
 |---|---|---|---|
 | **LongMemEval-30, qwen3.8-managed** | **28/30 (93%)** | **26/30 (87%)** | variance |
-| Planted facts, qwen3.8-managed | 15/18 | 18/18 | variance (v2's misses were its empty answers) |
+| Planted facts, qwen3.8-managed | 15/18 | 18/18 | variance: v2's three misses were its empty answers, so every answer written was right in both runs |
 | Planted facts, qwen3.8-fast | 18/18 | 18/18 | |
 | Planted facts, qwen3.8-passthrough | 17/18 | 17/18 | |
 | Empty answers (managed / fast / passthrough) | 3/48 / 0/18 / 0/18 | 0/48 / 0/18 / 0/18 | variance |
@@ -56,6 +61,7 @@ This is the run that sets the new recall baseline (ticket #62). It ran after bot
 | TTFT median, planted turns (managed / fast / passthrough) | 2.14 / 2.01 / 2.04 s | 2.23 / 2.22 / 2.00 s | variance |
 | Cache hit, turns 2+ (managed / fast / passthrough) | 81% / 85% / 92% | 82% / 85% / 89% | variance |
 | Thinking loops ended | 0/43 per profile | 0/43 per profile | |
+| Snippets per answer (managed / fast) | 6.6 / 3.4 | 6.7 / 4.7 | variance |
 
 Both are single runs, judged by the model under test. **Failures:** none. All 84 answers came back and were judged, and the largest managed prompt was 34,604 tokens against a 64K context.
 
@@ -66,8 +72,8 @@ Both are single runs, judged by the model under test. **Failures:** none. All 84
 All 18 cuts across both runs were on scripted turns, which think at the low level (1,024 tokens). No question reached the medium budget (4,096) in either run.
 
 **Why #60:** v2 told low turns xhigh's words. This run tells them to keep their thinking brief, and they think less.
-- **Generated tokens follow it:** they fell on the two profiles whose scripted turns think (passthrough 27,031 → 24,254, managed 50,681 → 42,865).
-- **The control rose:** fast, whose thinking is off and which #60 doesn't touch, generated 17,989 → 21,204.
+- **The evidence is the count and the mechanism.** Eight times fewer cuts, on the only turns whose instruction changed.
+- **Total generated tokens don't count as evidence.** They fell on the two profiles whose scripted turns think (passthrough −10%, managed −15%). But fast, whose thinking is off and which #60 doesn't touch, rose 18%. Moves that size are within this run's variation.
 - **Not #61:** the line-end cut moves where a cut lands, but every reply that thinks past the budget is still cut.
 
 **The line-end cut:** both cuts came at a line end (`cut=line_end`), and the engine's own cut was never needed. Two cuts say little more about #61.
@@ -87,7 +93,7 @@ From the proxy's usage lines, each question paired with the request before it:
 | Questions with no compaction before them | 18, all reprocessed in full | 19, of which 18 reused the whole previous prompt and one only its first 1,443 tokens |
 | Median prompt processed for a question | 20,370 tokens | 1,144 tokens |
 
-**This holds beyond the eval.** ADR 0009 says a change of level partway through a conversation reprocesses the whole prompt once. That remains true for low and high, whose effort writes text. Between off and medium nothing is written, so a harness that moves between them keeps its cache.
+**This holds beyond the eval.** ADR 0009 says a change of level partway through a conversation reprocesses the whole prompt once. That remains true for low and high, whose level names write an instruction into the template. Between off and medium nothing is written, so a harness that moves between them keeps its cache.
 
 ### Empty answers: 3 to 0 (variance)
 
@@ -109,7 +115,17 @@ From the proxy's usage lines, each question paired with the request before it:
 
 **Planted facts:**
 - **Passthrough's one miss moved:** in v2 it was a judge disagreement on the constraint. Here it is the retracted fact: "No. You asked to drop it earlier", where the expected answer adds that metrics come much later.
-- **Managed's three v2 misses** were its empty answers (above).
+- **Managed's three v2 misses** were its empty answers (above). The noise threshold for planted facts (one fact; see The new baseline) is for answers the model wrote. Empty answers are counted on their own line.
+- **The facts sat at different compaction depths:**
+
+| Facts by compactions gone through | v2: in view / 1 / 2+ | This run: in view / 1 / 2+ |
+|---|---|---|
+| qwen3.8-managed | 3 / 3 / 12 | 4 / 4 / 10 |
+| qwen3.8-fast | 4 / 4 / 10 | 4 / 2 / 12 |
+
+  - Retrieval is unchanged between the commits.
+  - Fast's snippets per answer rose (3.4 → 4.7) with more of its facts out of view. Managed's held (6.6 → 6.7).
+  - v2's three empty answers were among managed's facts at 2+ compactions, where v2 had two more facts than this run. All are variance.
 
 ### Compaction
 
@@ -122,11 +138,11 @@ From the proxy's usage lines, each question paired with the request before it:
 
 Both columns are counted the same way, from each run's `up` log. That log includes a compaction that finished just after v2's eval ended, so v2's write-up gave 253 compactions. Its largest prompt was 35,446, measured another way.
 
-Compaction is unchanged between the commits. The worker model's output is sampled, so these moves are variance. They match the longer LongMemEval phase.
+Compaction is unchanged between the commits, so these moves are variance in the worker's output (see Duration).
 
 ## The new baseline
 
-Later trials compare with this run: `ac21211`, `eval-v2.toml`, the command above, report `evals/reports/recall-20261204-034746.md`.
+Later trials compare with this run: `ac21211`, `eval-v2.toml`, the command above, report `evals/reports/recall-20261204-034746.md`. The table repeats the summary's figures, for citing on their own.
 
 | Measure | Baseline |
 |---|---|
@@ -139,7 +155,7 @@ Later trials compare with this run: `ac21211`, `eval-v2.toml`, the command above
 | TTFT median, LongMemEval questions | 9.85 s |
 | Cache hit, turns 2+ (managed / fast / passthrough) | 82% / 85% / 89% |
 
-**Noise:** treat a move of one to three LongMemEval questions, or one planted fact, as noise. A run of 30 can't resolve a smaller effect.
+**Noise:** treat a move of one to three LongMemEval questions, or one planted fact among the answers written, as noise. A run of 30 can't resolve a smaller effect.
 
 ## Next
 
