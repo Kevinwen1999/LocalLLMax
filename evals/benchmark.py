@@ -4,9 +4,9 @@
                               [--profile qwen3.8-passthrough] [--effort medium] [--runs 4]
 
 Needs `python -m localllmax up` running, with the same config (or run it at a past commit with
-`python -m evals.at_commit <commit> benchmark`). Each run sends the prompt alone, as the first
-user message of a new chat, streamed, so the proxy ends the thinking at a line end as it does
-for a harness. The prompts in evals/prompts/ are fixed: change one and earlier reports no longer
+`python -m evals.at_commit <commit> benchmark`, for a commit that has this eval and its prompts,
+from #63 on). Each run sends the prompt alone, as the first user message of a new conversation,
+streamed, so the proxy ends the thinking at a line end as it does for a harness. The prompts in evals/prompts/ are fixed: change one and earlier reports no longer
 compare.
 
 The report in evals/reports/ gives, for each run, its time to first token, the size of its
@@ -25,7 +25,7 @@ from pathlib import Path
 
 import httpx
 
-from evals.recall import current_commit, logged_replies
+from evals.recall import current_commit, logged_lines, logged_replies
 from evals.runtime import LogTail, Reply, read_reply, stream_events, utf8_console
 from localllmax.config import load_config
 from localllmax.governor import BUDGET_REACHED_LOG, LOOP_ENDED_LOG
@@ -50,7 +50,7 @@ class BenchmarkSettings:
 
 
 def replay(client: httpx.Client, proxy: str, prompt: str, profile: str, effort: str) -> Reply:
-    """One run: the prompt as the only message of a new chat, streamed through the proxy."""
+    """One run: the prompt as the only message of a new conversation, streamed through the proxy."""
     body = {
         "model": profile,
         "messages": [{"role": "user", "content": prompt}],
@@ -64,11 +64,9 @@ def replay(client: httpx.Client, proxy: str, prompt: str, profile: str, effort: 
 def budget_cuts(proxy_log: str) -> dict[str, str]:
     """Each reply the reasoning budget cut, by completion id, and where the cut came."""
     cuts = {}
-    for line in proxy_log.splitlines():
-        if BUDGET_REACHED_LOG in line and "completion=" in line:
-            completion = line.split("completion=")[1].split()[0]
-            cut = line.split(" cut=")[1].split()[0] if " cut=" in line else ""
-            cuts[completion] = CUT_WORDS.get(cut, "yes")
+    for completion, line in logged_lines(proxy_log, BUDGET_REACHED_LOG, "completion=").items():
+        cut = line.split(" cut=")[1].split()[0] if " cut=" in line else ""
+        cuts[completion] = CUT_WORDS.get(cut, "yes")
     return cuts
 
 

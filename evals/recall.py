@@ -466,11 +466,15 @@ def recall_table(title: str, answers: list[Answer], key: Callable[[Answer], str]
     return [*out, ""]
 
 
-def logged_replies(proxy_log: str, marker: str, id_after: str) -> set[str]:
-    """The completion ids of the replies the proxy logged a `marker` line for, each read from
-    right after `id_after` in its line."""
-    return {line.split(id_after)[1].split()[0] for line in proxy_log.splitlines()
+def logged_lines(proxy_log: str, marker: str, id_after: str) -> dict[str, str]:
+    """The proxy's `marker` lines, by the completion id read from right after `id_after` in each."""
+    return {line.split(id_after)[1].split()[0]: line for line in proxy_log.splitlines()
             if marker in line and id_after in line}
+
+
+def logged_replies(proxy_log: str, marker: str, id_after: str) -> set[str]:
+    """The completion ids of the replies the proxy logged a `marker` line for."""
+    return set(logged_lines(proxy_log, marker, id_after))
 
 
 def loops_ended(replies: Iterable[Reply], proxy_log: str) -> int:

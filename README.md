@@ -386,7 +386,10 @@ banned topics) whose thinking a medium budget cuts. With `up` running:
 ```powershell
 .\.venv\Scripts\python -m evals.benchmark                          # hydropulse-launch, passthrough, medium, 4 runs
 .\.venv\Scripts\python -m evals.benchmark --effort high --runs 2
+.\.venv\Scripts\python -m evals.benchmark --config eval-v2.toml --profile qwen3.8-managed --prompt evals/prompts/hydropulse-launch.md
 ```
+
+`--config` must be the config `up` runs with. Through `evals.at_commit` (below), the benchmark runs only at a commit that has it and its prompts, that is from #63 on.
 
 Each run sends the prompt alone, streamed, as a harness would. The report gives each run's time
 to first token, the size of its thinking and answer, and whether the budget cut its thinking (at
