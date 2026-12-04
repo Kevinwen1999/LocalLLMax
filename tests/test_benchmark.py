@@ -10,7 +10,7 @@ import httpx
 
 from evals.benchmark import BenchmarkSettings, render, replay
 from evals.runtime import Reply
-from localllmax.governor import BUDGET_REACHED_LOG
+from tests.samples import budget_line
 
 SETTINGS = BenchmarkSettings(
     config=Path("eval-v2-caveat.toml"),
@@ -20,13 +20,6 @@ SETTINGS = BenchmarkSettings(
     budget_message=" Considering the limited time, I answer now, and note briefly anything I did not verify.",
     commit="abc1234",
 )
-
-
-def budget_line(completion: str, cut: str) -> str:
-    return (
-        f"2026-12-04 10:00:00,000 localllmax.governor INFO {BUDGET_REACHED_LOG} profile=qwen3.8-passthrough "
-        f"completion={completion} level=medium budget_tokens=4096 reasoning_chars=17000 cut={cut}"
-    )
 
 
 def test_the_report_tells_each_run_s_budget_cut_from_the_proxy_log() -> None:

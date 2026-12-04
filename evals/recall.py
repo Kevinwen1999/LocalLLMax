@@ -23,11 +23,12 @@ Needs `python -m localllmax up` running, with the same config. It:
 
 The report in evals/reports/ gives recall per profile, per fact type and per number of
 compactions the fact went through, alongside time to first token, cache-hit percentage and
-loop rate, and each profile's empty answers (with those the answer retry rescued, from the
-proxy log). It lists every answer with the retrieved snippets
-the proxy added to its question, the lookups the model made in it (read from the admin
-transcript view) and its time to first token, and every miss with its question, correct
-answer and the answer given.
+loop rate, and each profile's empty answers (with those the answer retry rescued) and budget
+cuts (with those at a line end), both from the proxy log. It lists every answer with the
+retrieved snippets the proxy added to its question, the lookups the model made in it (read from
+the admin transcript view), its time to first token and its cached and processed prompt tokens,
+and every miss with its question, correct answer and the answer given. Its header says when the
+run started and ended.
 """
 
 from __future__ import annotations
@@ -50,7 +51,7 @@ import httpx
 from evals.planted import PLANTED, Fact, Filler, PlantedConversation, filler_text
 from evals.runtime import LogTail, Reply, mean_or_none, percent, read_reply, sse_events, utf8_console
 from localllmax.config import Config, load_config
-from localllmax.governor import LOOP_ENDED_LOG
+from localllmax.governor import BUDGET_REACHED_LOG, LOOP_ENDED_LOG
 from localllmax.lookup import ANSWER_RETRY_LOG
 
 LONGMEMEVAL_PATH = Path("data/longmemeval/longmemeval_s_cleaned.json")
@@ -403,6 +404,17 @@ class Settings:
     longmemeval_count: int
     # The code the run measured.
     commit: str = "unknown"
+    # When the run started, and when it ended (its report written).
+    started: datetime | None = None
+    ended: datetime | None = None
+
+
+def run_time_line(started: datetime | None, ended: datetime | None) -> str:
+    """When the run started and ended, and how long it took, for the report's header."""
+    if started is None or ended is None:
+        return "Run: start and end not recorded."
+    minutes = round((ended - started).total_seconds() / 60)
+    return f"Run: started {started:%Y-%m-%d %H:%M}, ended {ended:%Y-%m-%d %H:%M}, took {minutes // 60}h {minutes % 60}m."
 
 
 def recall_cell(answers: list[Answer]) -> str:
@@ -424,6 +436,12 @@ def median_cell(values: list[float | None]) -> str:
     """The median of the values that are known, as a table cell (seconds)."""
     known = [value for value in values if value is not None]
     return f"{statistics.median(known):.2f}" if known else "-"
+
+
+def tokens_median_cell(values: list[int | None]) -> str:
+    """The median of the token counts that are known, as a table cell."""
+    known = [value for value in values if value is not None]
+    return f"{statistics.median(known):.0f}" if known else "-"
 
 
 def seconds_cell(value: float | None) -> str:
@@ -482,6 +500,23 @@ def loops_ended(replies: Iterable[Reply], proxy_log: str) -> int:
     return sum(1 for reply in replies if reply.completion_id in ended)
 
 
+def budget_cuts(proxy_log: str) -> dict[str, str]:
+    """Each reply the reasoning budget cut, by completion id, and where the cut came, as the
+    proxy logs it (see ThinkingWatcher): `line_end`, `engine`, or "" from a proxy that didn't log it."""
+    return {
+        completion: line.split(" cut=")[1].split()[0] if " cut=" in line else ""
+        for completion, line in logged_lines(proxy_log, BUDGET_REACHED_LOG, "completion=").items()
+    }
+
+
+def budget_cuts_cell(replies: list[Reply], proxy_log: str) -> str:
+    """How many of the replies the reasoning budget cut, and how many of those at a line end."""
+    cuts = budget_cuts(proxy_log)
+    cut = [cuts[r.completion_id] for r in replies if r.completion_id in cuts]
+    at_line_end = sum(where == "line_end" for where in cut)
+    return f"{len(cut)}/{len(replies)}" + (f", {at_line_end} at a line end" if cut else "")
+
+
 def empty_answers_cell(answers: list[Answer], proxy_log: str) -> str:
     """How many of the answers were empty answers, whether or not the answer retry then got the
     model to write one, and how many reached the harness empty."""
@@ -508,6 +543,8 @@ def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
         f"{settings.longmemeval_count}. The judge is the main model, not LongMemEval's GPT-4o, so those numbers "
         "compare only loosely with published ones.",
         "",
+        run_time_line(settings.started, settings.ended),
+        "",
         f"Commit: `{settings.commit}`. Retrieval: relevance floor {managed.retrieval_relevance_floor}, allowance "
         f"{managed.retrieval_allowance_tokens} tokens, clip window {managed.snippet_clip_chars} characters, "
         f"short queries under {managed.short_query_chars} characters; at most {managed.max_lookups_per_reply} "
@@ -527,16 +564,20 @@ def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
         "reached the harness empty follows. Snippets per answer: retrieved snippets the proxy added to the "
         "question; lookups per answer: lookup tool calls in the answer (both means over the profile's answers).",
         "",
+        "Budget cuts: planted turns and answers whose thinking the reasoning budget ended (from the proxy "
+        "log), out of all of them, and how many of those were cut at a line end rather than by the engine.",
+        "",
         "| Profile | Planted facts | LongMemEval | Empty answers | Snippets per answer | Lookups per answer "
-        "| TTFT median, planted turns (s) | TTFT median, LongMemEval questions (s) | Cache hit, turns 2+ "
-        "| Loops ended |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| TTFT median, planted turns (s) | TTFT median, LongMemEval questions (s) "
+        "| Processed tokens median, LongMemEval questions | Cache hit, turns 2+ | Loops ended | Budget cuts |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for profile in profiles:
         conversations = evaluation.turns.get(profile, [])
         replies = [r for c in conversations for r in c]
         hits = [h for c in conversations for r in c[1:] if (h := r.cache_hit) is not None]
         own = [a for a in answers if a.profile == profile]
+        own_longmemeval = [a.reply for a in own if a.suite == "longmemeval"]
         added = [a.added for a in own if a.added is not None]
         out.append(
             f"| {profile} | {recall_cell([a for a in own if a.suite == 'planted'])} | "
@@ -544,8 +585,10 @@ def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
             f"{empty_answers_cell(own, proxy_log)} | "
             f"{mean_cell([a.snippets for a in added])} | {mean_cell([a.lookups for a in added])} | "
             f"{median_cell([r.ttft_s for r in replies])} | "
-            f"{median_cell([a.reply.ttft_s for a in own if a.suite == 'longmemeval'])} | "
-            f"{percent(mean_or_none(hits, 2))} | {loops_ended(replies, proxy_log)}/{len(replies)} |"
+            f"{median_cell([r.ttft_s for r in own_longmemeval])} | "
+            f"{tokens_median_cell([r.processed_tokens for r in own_longmemeval])} | "
+            f"{percent(mean_or_none(hits, 2))} | {loops_ended(replies, proxy_log)}/{len(replies)} | "
+            f"{budget_cuts_cell([*replies, *(a.reply for a in own)], proxy_log)} |"
         )
     out += [""]
     if planted:
@@ -564,12 +607,16 @@ def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
     out += [
         "## Answers",
         "",
-        "| Profile | Suite | Source | Kind | Right | Snippets | Lookups | TTFT (s) |",
-        "|---|---|---|---|---|---|---|---|",
+        "Cached and processed tokens: the question's prompt tokens the engine found in its cache, and those "
+        "it had to process.",
+        "",
+        "| Profile | Suite | Source | Kind | Right | Snippets | Lookups | TTFT (s) | Cached tokens | Processed tokens |",
+        "|---|---|---|---|---|---|---|---|---|---|",
         *(
             f"| {a.profile} | {a.suite} | {a.source} | {a.kind} | {verdict_cell(a.correct)} | "
             f"{count_cell(a.added.snippets if a.added else None)} | {count_cell(a.added.lookups if a.added else None)} | "
-            f"{seconds_cell(a.reply.ttft_s)} |"
+            f"{seconds_cell(a.reply.ttft_s)} | {count_cell(a.reply.cached_tokens)} | "
+            f"{count_cell(a.reply.processed_tokens)} |"
             for a in answers
         ),
         "",
@@ -624,7 +671,8 @@ def main() -> None:
 
     config = load_config(args.config)
     proxy_log = LogTail(config.log_file("proxy"))
-    run_id = f"{datetime.now():%Y%m%d-%H%M%S}"
+    started = datetime.now()
+    run_id = f"{started:%Y%m%d-%H%M%S}"
     with httpx.Client(timeout=1800) as client:
         proxy = Proxy(client, f"http://{config.proxy.host}:{config.proxy.port}")
         evaluation = Evaluation(proxy, config, run_id, args.turn_effort, args.question_effort)
@@ -648,7 +696,8 @@ def main() -> None:
 
     time.sleep(1)  # let the proxy flush its log
     settings = Settings(
-        args.config, args.filler_tokens, args.turn_effort, args.question_effort, args.longmemeval, commit=current_commit()
+        args.config, args.filler_tokens, args.turn_effort, args.question_effort, args.longmemeval,
+        commit=current_commit(), started=started, ended=datetime.now(),
     )
     report_dir = Path("evals/reports")
     report_dir.mkdir(parents=True, exist_ok=True)

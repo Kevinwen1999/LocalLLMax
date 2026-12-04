@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from localllmax.governor import BUDGET_REACHED_LOG
+
 # A leading space and no trailing newline, so the forced message tokenizes the same as the
 # re-rendered history and the next turn stays cached (runtime eval, 2026-11-28).
 BUDGET_MESSAGE = (
@@ -31,3 +33,11 @@ ENGINE_OVERFLOW: dict[str, Any] = {
         "n_ctx": 65536,
     }
 }
+
+
+def budget_line(completion: str, cut: str) -> str:
+    """The proxy log's line for a reply the reasoning budget cut, `cut` saying where."""
+    return (
+        f"2026-12-04 10:00:00,000 localllmax.governor INFO {BUDGET_REACHED_LOG} profile=qwen3.8-passthrough "
+        f"completion={completion} level=medium budget_tokens=4096 reasoning_chars=17000 cut={cut}"
+    )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import httpx
@@ -24,6 +25,7 @@ from evals.recall import (
 from evals.runtime import Reply, utf8_console
 from localllmax.config import load_config
 from localllmax.lookup import ANSWER_RETRY_LOG
+from tests.samples import budget_line
 
 CONFIG = load_config(Path("localllmax.toml"))
 # The answer part of one reply, generously; the chat template drops earlier turns' thinking.
@@ -248,6 +250,52 @@ def test_the_recall_report_gives_each_answer_s_time_to_first_token() -> None:
     assert "| qwen3.8-managed | longmemeval | q1 | multi-session | yes | 4 | 0 | 17.30 |" in report
     # A reply with no time to first token recorded.
     assert "| qwen3.8-passthrough | planted | coding | name | yes | - | - | - |" in report
+
+
+def test_the_recall_report_gives_each_answer_s_cached_and_processed_prompt_tokens() -> None:
+    evaluation = Evaluation(Proxy(httpx.Client(), ""), CONFIG, "run", DEFAULT_TURN_EFFORT, None)
+    evaluation.answers = [
+        Answer("qwen3.8-managed", "longmemeval", "q1", "multi-session", "Q?", "A",
+               Reply(content="A", ttft_s=4.0, timings={"cache_n": 21000, "prompt_n": 1800}),
+               judge_prompt="", correct=True, added=AdditionCounts(4, 0)),
+        Answer("qwen3.8-managed", "longmemeval", "q2", "multi-session", "Q?", "A",
+               Reply(content="A", ttft_s=9.0, timings={"cache_n": 0, "prompt_n": 23000}),
+               judge_prompt="", correct=True, added=AdditionCounts(4, 0)),
+    ]
+
+    report = render(Settings(Path("x.toml"), 2500, "low", None, 2), evaluation, proxy_log="")
+
+    assert "| TTFT (s) | Cached tokens | Processed tokens |" in report
+    assert "| q1 | multi-session | yes | 4 | 0 | 4.00 | 21000 | 1800 |" in report
+    # Beside the LongMemEval questions' median TTFT, the median of the prompt tokens they processed.
+    assert "| TTFT median, LongMemEval questions (s) | Processed tokens median, LongMemEval questions |" in report
+    assert "| - | 6.50 | 12400 |" in report
+
+
+def test_the_recall_report_states_when_the_run_started_and_ended_and_how_long_it_took() -> None:
+    evaluation = Evaluation(Proxy(httpx.Client(), ""), CONFIG, "run", DEFAULT_TURN_EFFORT, None)
+    settings = Settings(Path("x.toml"), 2500, "low", None, 0,
+                        started=datetime(2026, 12, 4, 9, 5), ended=datetime(2026, 12, 4, 17, 17))
+
+    report = render(settings, evaluation, proxy_log="")
+
+    assert "Run: started 2026-12-04 09:05, ended 2026-12-04 17:17, took 8h 12m." in report
+
+
+def test_the_recall_report_counts_each_profile_s_budget_cuts_and_those_at_a_line_end() -> None:
+    evaluation = Evaluation(Proxy(httpx.Client(), ""), CONFIG, "run", DEFAULT_TURN_EFFORT, None)
+    # Two planted turns and one answer: a turn cut at a line end, the answer cut by the engine.
+    evaluation.turns["qwen3.8-managed"].append([Reply(completion_id="t1"), Reply(completion_id="t2")])
+    evaluation.answers = [
+        Answer("qwen3.8-managed", "planted", "coding", "number", "Q?", "A", Reply(completion_id="a1", content="A"),
+               judge_prompt="", correct=True),
+    ]
+    proxy_log = "\n".join([budget_line("t2", "line_end"), budget_line("a1", "engine"), budget_line("other", "engine")])
+
+    report = render(Settings(Path("x.toml"), 2500, "low", None, 0), evaluation, proxy_log=proxy_log)
+
+    assert "| Loops ended | Budget cuts |" in report
+    assert "| 0/2 | 2/3, 1 at a line end |" in report
 
 
 def test_the_recall_report_records_the_commit_the_profiles_switches_and_the_retrieval_settings() -> None:

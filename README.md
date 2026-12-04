@@ -342,7 +342,8 @@ compactions with long pastes, change one and retract another, and then ask about
 It also runs a LongMemEval subset through the managed profile. The main model grades every
 answer with LongMemEval's judge prompts. The report gives recall per profile, per fact type
 and per number of compactions, beside time to first token, cache-hit % and empty answers, and
-lists every miss with the question and the answer given.
+lists every miss with the question and the answer given. Its header says when the run started
+and ended and how long it took.
 
 LongMemEval's data (277 MB, MIT licence) goes in `data/longmemeval/`:
 
@@ -365,10 +366,14 @@ With `up` running (and the same `--config` as `up`):
 
 Each LongMemEval question feeds about 125K tokens of chat history through compaction, which
 takes several minutes (per profile it runs under). The report lists every answer with the
-retrieved snippets the proxy added to its question, the lookups the model made in it and its
-time to first token, and gives the snippets' and lookups' mean per profile. It also counts each
-profile's empty answers, including those the answer retry then got an answer for (found by the
-retry's line in the proxy log), and how many reached the harness empty. The eval's conversations
+retrieved snippets the proxy added to its question, the lookups the model made in it, its
+time to first token, and the question's prompt tokens the engine had cached and had to
+process. Per profile it gives the snippets' and lookups' mean, and beside the LongMemEval
+questions' median time to first token, the median of their processed prompt tokens. It also
+counts each profile's empty answers, including those the answer retry then got an answer for
+(found by the retry's line in the proxy log), and how many reached the harness empty, and its
+budget cuts: the planted turns and answers whose thinking the reasoning budget ended, with how
+many of those were cut at a line end (from the proxy log's `thinking budget reached` lines). The eval's conversations
 are stored like any others, so point `up` at a config with its own `[store] path` to keep them
 out of your own.
 
