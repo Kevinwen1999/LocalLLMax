@@ -73,6 +73,15 @@ Each level is a reasoning budget in tokens, set under `[thinking.levels]` in `lo
 When the budget runs out, the model is given the budget message, which closes its thinking, and
 it answers.
 
+On a streamed reply the thinking doesn't stop mid-sentence: once the budget is spent, the proxy
+ends it at the first line end, through the engine's control endpoint. The engine finishes the
+token it is generating when the call arrives, so the budget message usually follows the next
+line's first token (`…PRIME\n73 Considering the limited time…`). The engine may think up to
+`line_end_wait_tokens` (default 200) past the budget, and cuts it there if no line has ended;
+that wait never comes out of the answer room. A reply that isn't streamed is cut at the budget,
+as is every reply with `line_end_wait_tokens = 0`. The proxy logs each cut as `thinking budget
+reached`, ending `cut=line_end` or `cut=engine`.
+
 The model is also told its level, in its chat template's words: `[thinking.template_effort]`
 names each level's `reasoning_effort` for the template. For Qwen3.8 that is `low` → `low` ("keep
 your thinking brief"), `medium` → `medium` (no instruction), `high` → `xhigh` ("think carefully…

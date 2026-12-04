@@ -688,6 +688,43 @@ async def test_a_later_round_gets_only_the_reasoning_budget_the_earlier_rounds_l
     assert second["reasoning_budget_tokens"] == first["reasoning_budget_tokens"] - 3
 
 
+async def test_a_later_streamed_round_may_think_what_is_left_of_the_budget_and_the_line_end_wait(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    history = [*await compacted(proxy, engine, worker), ASK_AGAIN]
+    engine.reply_stream(LOOKUP_ROUND)  # thinks three words: three tokens to the fake engine
+    engine.reply_stream(ANSWER_ROUND)
+
+    await send(proxy, None, history, stream=True)
+
+    first, second = engine.requests[-2:]
+    assert first["reasoning_budget_tokens"] == 4096 + 200
+    assert second["reasoning_budget_tokens"] == 4096 + 200 - 3
+
+
+async def test_past_the_budget_a_lookup_round_s_thinking_ends_at_its_first_line_end(
+    tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    # A low level of ten tokens, eight of them thought before the lookup.
+    config = LOOKUP_CONFIG + "\n[thinking.levels]\nlow = 10\n"
+    async with make_proxy(tmp_path, upstreams(engine, worker), config=config) as proxy:
+        history = [*await compacted(proxy, engine, worker), ASK_AGAIN]
+        engine.reply_stream([
+            *(engine_event({"reasoning_content": f"a{k} "}) for k in range(1, 9)),
+            *call_deltas("call_lookup_1", LOOKUP, {"query": "relay port"}),
+            engine_event(finish="tool_calls", tokens=usage(100, 8)),
+        ])
+        engine.reply_stream([
+            *(engine_event({"reasoning_content": piece}, completion_id="chatcmpl-r2") for piece in ["b1 ", "b2 ", "b3\n", "b4\n"]),
+            *ANSWER_ROUND[1:],
+        ])
+
+        await send(proxy, None, history, stream=True, reasoning_effort="low")
+
+    # The budget is spent at the lookup round's third token; the line ends there.
+    assert engine.control_calls == [{"id": "chatcmpl-r2", "action": "reasoning_end"}]
+
+
 @pytest.mark.parametrize("stream", [False, True])
 async def test_a_later_round_asks_only_for_what_the_output_cap_has_left(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer, stream: bool

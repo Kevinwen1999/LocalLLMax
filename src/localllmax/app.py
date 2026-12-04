@@ -235,7 +235,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         upstream_request = client.build_request("POST", f"{upstream_url}{api.path}", json=upstream_body)
         usage = UsageWatcher(profile.name, prepared)
         # One watcher for the whole reply: the loop detector and the budget log span its rounds.
-        watcher = ThinkingWatcher(config.thinking, profile.name, prepared)
+        watcher = ThinkingWatcher(config.thinking, profile.name, prepared, count_tokens)
 
         def observe_whole(payload: dict[str, Any]) -> None:
             if prepared.thinking_on:
@@ -315,7 +315,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                     for event in decoder.feed(data):
                         usage.observe(event)
                         hold.completion_id = usage.completion_id
-                        if prepared.thinking_on and watcher.observe(event):
+                        if prepared.thinking_on and await watcher.observe(event):
                             await end_thinking(watcher.completion_id)
                     yield data
             finally:
@@ -329,7 +329,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
             generation now running for requests waiting behind it, and the thinking governor
             watches the reasoning across rounds, ending thinking in whichever round loops."""
             hold.completion_id = event.get("id") or hold.completion_id
-            if prepared.thinking_on and watcher.observe(event):
+            if prepared.thinking_on and await watcher.observe(event):
                 await end_thinking(watcher.completion_id)
 
         async def open_round(round_body: dict[str, Any]) -> httpx.Response:

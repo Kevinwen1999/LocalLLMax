@@ -119,7 +119,7 @@ How much the model may reason before answering: off, or a named budget such as l
 _Avoid_: reasoning mode, effort (except when naming a field: the harness's `reasoning_effort` and `output_config.effort`, or the chat template's `reasoning_effort`, which `template_effort` sets)
 
 **Reasoning budget**:
-The most thinking tokens a thinking level allows in one reply, shrunk when the output cap leaves less than that beside the answer room. When it runs out, the model is given the budget message.
+The most thinking tokens a thinking level allows in one reply, shrunk when the output cap leaves less than that beside the answer room. When it runs out, the model is given the budget message: on a streamed reply at the end of the line it is on, a little past the budget if need be, never into the answer room.
 _Avoid_: thinking limit, max reasoning
 
 **Budget message**:
