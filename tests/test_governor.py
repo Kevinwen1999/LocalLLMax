@@ -461,6 +461,29 @@ async def test_a_configured_budget_message_is_sent_without_trailing_newlines(
     assert sent["reasoning_budget_message"] == "Answer now."
 
 
+async def test_reaching_the_budget_is_logged_when_the_reasoning_holds_a_configured_budget_message(
+    tmp_path: Path, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The caveat wording trialled in #63: longer than the default, so it streams in more pieces.
+    candidate = (
+        " Considering the limited time by the user, I have to give the solution based on the thinking"
+        " directly now, and note briefly anything I did not get to verify."
+    )
+    config = BASE_CONFIG + f'\n[thinking]\nbudget_message = "{candidate}"\n'
+    forced = [*VARIED[:3], *(candidate[i : i + 30] for i in range(0, len(candidate), 30))]
+    engine.reply_stream(reasoning_stream(forced, "Rayleigh scattering.", "chatcmpl-caveat"))
+    caplog.set_level(logging.INFO, logger="localllmax")
+
+    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=config) as proxy:
+        await proxy.post(
+            "/v1/chat/completions",
+            json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "stream": True},
+        )
+
+    [record] = [r for r in caplog.records if "thinking budget reached" in r.getMessage()]
+    assert "completion=chatcmpl-caveat" in record.getMessage()
+
+
 @pytest.mark.parametrize(
     ("settings", "budget"),
     [
