@@ -8,3 +8,5 @@ tools/
 logs/
 evals/reports/
 data/longmemeval/
+# Recall runs' results files, beside the store (evals/recall_results.py)
+*-recall-*.jsonl

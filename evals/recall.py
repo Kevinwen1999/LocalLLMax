@@ -1,9 +1,12 @@
 """Recall eval: how much of a long conversation survives compaction, measured on real hardware.
 
     python -m evals.recall [--config localllmax.toml] [--profiles a,b] [--longmemeval 6]
-                           [--longmemeval-profiles a,b]
+                           [--longmemeval-profiles a,b] [--resume RUN_ID]
 
-Needs `python -m localllmax up` running, with the same config. It:
+Needs `python -m localllmax up` running, with the same config. Each answer goes to the run's
+results file as it comes (evals/recall_results.py), beside the config's store; `--resume`, with
+the run id and the options the run started with, carries on a run that was cut short, asking
+only the questions it has no answer to yet. It:
 
 1. replays the planted-fact conversations (evals/planted.py) under every profile, or the ones
    `--profiles` names. Long pastes push the facts through several compactions, one or two,
@@ -16,8 +19,8 @@ Needs `python -m localllmax up` running, with the same config. It:
    `lookup_tool`). LongMemEval calls the chats of a question's history "sessions": they are
    fed in, oldest first, as one managed conversation per profile that compacts as it goes,
    and then the question is asked.
-3. has the main model judge every answer, after all conversations (so judging never evicts
-   their cache), with LongMemEval's own judge prompts and protocol. LongMemEval's published
+3. has the main model judge every answer in the results file, after all conversations (so
+   judging never evicts their cache), with LongMemEval's own judge prompts and protocol. LongMemEval's published
    numbers use GPT-4o as the judge; here the judge is the model under test, so they compare
    only loosely.
 
@@ -28,7 +31,7 @@ cuts (with those at a line end), both from the proxy log. It lists every answer 
 retrieved snippets the proxy added to its question, the lookups the model made in it (read from
 the admin transcript view), its time to first token and its cached and processed prompt tokens,
 and every miss with its question, correct answer and the answer given. Its header says when the
-run started and ended.
+run started and ended, and for a resumed run, when each part ran.
 """
 
 from __future__ import annotations
@@ -44,11 +47,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Any
 
 import httpx
 
 from evals.planted import PLANTED, Fact, Filler, PlantedConversation, filler_text
+from evals.recall_results import AdditionCounts, Answer, AnswerKey, ResultsFile, RunPart, RunResults
 from evals.runtime import LogTail, Reply, mean_or_none, percent, read_reply, sse_events, utf8_console
 from localllmax.config import Config, load_config
 from localllmax.governor import BUDGET_REACHED_LOG, LOOP_ENDED_LOG
@@ -77,39 +81,8 @@ LOOKUPS_KIND = "lookups"
 DEFAULT_FILLER_TOKENS = 2500
 # Scripted turns think at most this much; questions think at each profile's own level.
 DEFAULT_TURN_EFFORT = "low"
-
-Suite = Literal["planted", "longmemeval"]
-
-
-class AdditionCounts(NamedTuple):
-    """What the proxy added for one question: the retrieved snippets on the question, and the
-    lookups the model made in its answer."""
-
-    snippets: int
-    lookups: int
-
-
-@dataclass
-class Answer:
-    """One question asked of a profile, and what it answered."""
-
-    profile: str
-    suite: Suite
-    # The planted conversation, or the LongMemEval question id.
-    source: str
-    # The fact type, or the LongMemEval question type.
-    kind: str
-    question: str
-    expected: str
-    reply: Reply
-    judge_prompt: str
-    # How many compactions the fact had gone through when asked about: for a planted fact,
-    # those since it left the model's view; for LongMemEval, all of the conversation's. None
-    # for a profile that doesn't compact.
-    compactions: int | None = None
-    correct: bool | None = None
-    # What the proxy added for the question; None where it keeps no transcript (passthrough).
-    added: AdditionCounts | None = None
+# The proxy log lines the report reads, by what they say.
+REPORTED_LOGS = (LOOP_ENDED_LOG, BUDGET_REACHED_LOG, ANSWER_RETRY_LOG)
 
 
 @dataclass
@@ -181,18 +154,45 @@ def compactions_since(snapshots: list[dict[str, Any]], message_index: int) -> in
 
 @dataclass
 class Evaluation:
+    """One part of a run: it asks every question the results file doesn't have an answer to yet,
+    and writes each answer there as it comes."""
+
     proxy: Proxy
     config: Config
-    run_id: str
+    results: ResultsFile
     # The reasoning_effort for scripted turns (never raising a profile that thinks less), and
     # for questions (None: each profile's own default, which is what's being measured).
     turn_effort: str
     question_effort: str | None
-    answers: list[Answer] = field(default_factory=list)
+    # The proxy's log, whose lines the report reads are copied into the results file.
+    proxy_log: LogTail | None = None
     failures: list[Failure] = field(default_factory=list)
-    # Each planted conversation's turn replies, by profile, for time to first token, cache
-    # hits and loops.
-    turns: dict[str, list[list[Reply]]] = field(default_factory=lambda: defaultdict(list))
+    # What earlier parts of the run answered, never asked again.
+    answered: set[AnswerKey] = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.answered = {answer.key for answer in self.results.read().answers}
+
+    @property
+    def resumed_part(self) -> int | None:
+        """Which part of the run goes on, after a resume. The eval's conversations name it, so a
+        part never continues one an earlier part left half done."""
+        return self.results.part if self.results.part > 1 else None
+
+    def run(
+        self, *, planted_profiles: Iterable[str] = (), filler_tokens: int = DEFAULT_FILLER_TOKENS,
+        longmemeval_items: Iterable[dict[str, Any]] = (), longmemeval_profiles: Iterable[str] = (),
+    ) -> None:
+        """Every planted conversation under each of `planted_profiles`, then the LongMemEval
+        items under each of `longmemeval_profiles`."""
+        for profile in planted_profiles:
+            for conversation in PLANTED:
+                self.attempt(profile, conversation.name, partial(self.planted, profile, conversation, filler_tokens))
+        items = list(longmemeval_items)
+        # One profile at a time, so each profile's conversations stay warm in the cache.
+        for profile in longmemeval_profiles:
+            for item in items:
+                self.attempt(profile, item["question_id"], partial(self.longmemeval, profile, item))
 
     def turn_thinking(self, profile: str) -> dict[str, Any]:
         if self.config.profiles[profile].default_thinking_level == "off":
@@ -209,31 +209,58 @@ class Evaluation:
         except (httpx.HTTPError, RuntimeError) as exc:
             print(f"  FAILED {profile} {source}: {exc}")
             self.failures.append(Failure(profile, source, str(exc)))
+        finally:
+            self.keep_proxy_log()
+
+    def keep_proxy_log(self) -> None:
+        """Copy the proxy log lines the report reads, written since the last copy, into the
+        results file: after a resume, the earlier part's lines are only there. Done after every
+        record, since a shutdown runs no `finally`."""
+        if self.proxy_log is not None:
+            lines = self.proxy_log.read_new().splitlines(keepends=True)
+            self.results.record_proxy_log("".join(line for line in lines if any(m in line for m in REPORTED_LOGS)))
+
+    def record(self, answer: Answer) -> None:
+        self.results.record_answer(answer)
+        self.answered.add(answer.key)
+        # The reply's own lines (an answer retry, a budget cut) are logged before it ends.
+        self.keep_proxy_log()
 
     # --- 1. Planted facts ---------------------------------------------------------------
 
     def planted(self, profile: str, conversation: PlantedConversation, filler_tokens: int) -> None:
-        # A system prompt of its own, so this run never matches an earlier run's stored conversation.
-        system = f"{conversation.system}\n\n(Eval run {self.run_id}, {profile}.)"
+        facts = [f for f in conversation.facts
+                 if AnswerKey(profile, "planted", conversation.name, f.question) not in self.answered]
+        if not facts:
+            print(f"  {profile} {conversation.name}: answered before the resume")
+            return
+        # A system prompt of its own, so this run never matches an earlier run's stored
+        # conversation, nor this run's from before a resume.
+        part = f", part {self.resumed_part}" if self.resumed_part else ""
+        system = f"{conversation.system}\n\n(Eval run {self.results.run_id}{part}, {profile}.)"
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
         planted_at: dict[Fact, int] = {}
         replies: list[Reply] = []
-        self.turns[profile].append(replies)
         conversation_id = None
-        for number, turn in enumerate(conversation.turns, start=1):
-            if isinstance(turn, Filler):
-                text = filler_text(conversation, turn, filler_tokens)
-            else:
-                text = turn.text
-                planted_at.update({fact: len(messages) for fact in turn.facts})
-            messages.append({"role": "user", "content": text})
-            reply, conversation_id = self.proxy.chat(profile, messages, **self.turn_thinking(profile))
-            replies.append(reply)
-            messages.append(as_echoed(reply))
-            print(f"  {profile} {conversation.name} turn {number}: ttft={reply.ttft_s or 0:.2f}s "
-                  f"hit={percent(reply.cache_hit)}")
+        try:
+            for number, turn in enumerate(conversation.turns, start=1):
+                if isinstance(turn, Filler):
+                    text = filler_text(conversation, turn, filler_tokens)
+                else:
+                    text = turn.text
+                    planted_at.update({fact: len(messages) for fact in turn.facts})
+                messages.append({"role": "user", "content": text})
+                reply, conversation_id = self.proxy.chat(profile, messages, **self.turn_thinking(profile))
+                replies.append(reply)
+                messages.append(as_echoed(reply))
+                print(f"  {profile} {conversation.name} turn {number}: ttft={reply.ttft_s or 0:.2f}s "
+                      f"hit={percent(reply.cache_hit)}")
+        finally:
+            # A conversation that failed partway counts the turns it got through.
+            self.results.record_turns(profile, conversation.name, replies)
+            self.keep_proxy_log()
 
-        for fact in conversation.facts:
+        for fact in facts:
             compactions = None
             if conversation_id is not None:
                 # Every question sees the memory as compaction has settled it, and counts that.
@@ -244,7 +271,7 @@ class Evaluation:
                 profile, [*messages, {"role": "user", "content": fact.question}], **self.question_thinking()
             )
             added = self.proxy.additions_on(branch, len(messages)) if branch is not None else None
-            self.answers.append(Answer(
+            self.record(Answer(
                 profile, "planted", conversation.name, fact.kind, fact.question, fact.answer, reply,
                 judge_prompt=judge_template(fact.kind).format(fact.question, fact.answer, reply.content),
                 compactions=compactions, added=added,
@@ -254,8 +281,13 @@ class Evaluation:
     # --- 2. LongMemEval -----------------------------------------------------------------
 
     def longmemeval(self, profile: str, item: dict[str, Any]) -> None:
-        # Each profile its own conversation: the profiles differ in what they add to it.
-        conversation_id = f"lme-{self.run_id}-{profile}-{item['question_id']}"
+        if AnswerKey(profile, "longmemeval", item["question_id"], item["question"]) in self.answered:
+            print(f"  longmemeval {item['question_id']} under {profile}: answered before the resume")
+            return
+        # Each profile its own conversation: the profiles differ in what they add to it. After a
+        # resume, a new one, never the one an earlier part may have left with half the history.
+        part = f"-part{self.resumed_part}" if self.resumed_part else ""
+        conversation_id = f"lme-{self.results.run_id}{part}-{profile}-{item['question_id']}"
         messages: list[dict[str, Any]] = [{"role": "system", "content": "You are a helpful assistant."}]
         pending: list[dict[str, Any]] = []
         sessions = list(zip(item["haystack_sessions"], item["haystack_dates"]))
@@ -280,7 +312,7 @@ class Evaluation:
         expected = str(item["answer"])  # some answers are numbers
         template = JUDGE_ABSTENTION if is_abstention(item) else judge_template(item["question_type"])
         added = self.proxy.additions_on(conversation_id, len(messages))
-        self.answers.append(Answer(
+        self.record(Answer(
             profile, "longmemeval", item["question_id"], item["question_type"], item["question"], expected, reply,
             judge_prompt=template.format(item["question"], expected, reply.content),
             compactions=len(self.proxy.snapshots(conversation_id)), added=added,
@@ -402,19 +434,35 @@ class Settings:
     turn_effort: str
     question_effort: str | None
     longmemeval_count: int
-    # The code the run measured.
+    # The code that wrote the report; for a resumed run, the header lists each part's too.
     commit: str = "unknown"
-    # When the run started, and when it ended (its report written).
-    started: datetime | None = None
+    # When the run ended: its report written.
     ended: datetime | None = None
 
 
-def run_time_line(started: datetime | None, ended: datetime | None) -> str:
-    """When the run started and ended, and how long it took, for the report's header."""
-    if started is None or ended is None:
-        return "Run: start and end not recorded."
-    minutes = round((ended - started).total_seconds() / 60)
-    return f"Run: started {started:%Y-%m-%d %H:%M}, ended {ended:%Y-%m-%d %H:%M}, took {minutes // 60}h {minutes % 60}m."
+def run_time_lines(parts: list[RunPart], ended: datetime | None) -> list[str]:
+    """When the run started and ended, and how long it took, for the report's header. A resumed
+    run took the time its parts ran, each up to its last record, and the last up to `ended`."""
+    if not parts:
+        return ["Run: start and end not recorded.", ""]
+    ends = [part.last_record for part in parts[:-1]] + [ended or parts[-1].last_record]
+    took = sum(((end - part.started).total_seconds() for part, end in zip(parts, ends)), 0.0)
+    minutes = round(took / 60)
+    line = (f"Run: started {parts[0].started:%Y-%m-%d %H:%M}, ended {ends[-1]:%Y-%m-%d %H:%M}, "
+            f"took {minutes // 60}h {minutes % 60}m")
+    if len(parts) == 1:
+        return [f"{line}.", ""]
+    out = [f"{line} running (the time between parts left out), in {len(parts)} parts. The run was stopped "
+           "and resumed: the engine's cache started cold at each resume, so the first turns' TTFT and cache "
+           "hits after it can differ. A planted conversation stopped between its questions is replayed to ask "
+           "the rest, its turns then counted from the replay.", ""]
+    for number, (part, end) in enumerate(zip(parts, ends), start=1):
+        until = f"its last record at {end:%Y-%m-%d %H:%M}" if number < len(parts) else f"{end:%Y-%m-%d %H:%M}"
+        answers = f"{part.answers} answer" + ("" if part.answers == 1 else "s")
+        resumed = f", resumed after {part.resumed_after}" if part.resumed_after else ""
+        out.append(f"- Part {number}: {part.started:%Y-%m-%d %H:%M} to {until}, {answers}, "
+                   f"commit `{part.commit}`{resumed}.")
+    return [*out, ""]
 
 
 def recall_cell(answers: list[Answer]) -> str:
@@ -432,16 +480,11 @@ def mean_cell(values: list[float | None], digits: int = 1) -> str:
     return f"{statistics.mean(known):.{digits}f}" if known else "-"
 
 
-def median_cell(values: list[float | None]) -> str:
-    """The median of the values that are known, as a table cell (seconds)."""
+def median_cell(values: list[float | None] | list[int | None], digits: int = 2) -> str:
+    """The median of the values that are known, as a table cell: seconds to 2 places by default,
+    token counts with `digits` 0."""
     known = [value for value in values if value is not None]
-    return f"{statistics.median(known):.2f}" if known else "-"
-
-
-def tokens_median_cell(values: list[int | None]) -> str:
-    """The median of the token counts that are known, as a table cell."""
-    known = [value for value in values if value is not None]
-    return f"{statistics.median(known):.0f}" if known else "-"
+    return f"{statistics.median(known):.{digits}f}" if known else "-"
 
 
 def seconds_cell(value: float | None) -> str:
@@ -528,12 +571,14 @@ def empty_answers_cell(answers: list[Answer], proxy_log: str) -> str:
     return f"{len(empty)}/{len(answers)}" + (f", {left} left empty" if empty else "")
 
 
-def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
-    answers = evaluation.answers
-    profiles = sorted({a.profile for a in answers} | set(evaluation.turns))
+def render(settings: Settings, config: Config, results: RunResults, failures: Iterable[Failure] = ()) -> str:
+    answers = results.answers
+    proxy_log = results.proxy_log
+    profiles = sorted({a.profile for a in answers} | set(results.turns))
     planted = [a for a in answers if a.suite == "planted"]
     longmemeval = [a for a in answers if a.suite == "longmemeval"]
-    managed = evaluation.config.managed
+    managed = config.managed
+    failures = list(failures)
     out = [
         f"# Recall eval {datetime.now():%Y-%m-%d %H:%M}",
         "",
@@ -543,14 +588,13 @@ def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
         f"{settings.longmemeval_count}. The judge is the main model, not LongMemEval's GPT-4o, so those numbers "
         "compare only loosely with published ones.",
         "",
-        run_time_line(settings.started, settings.ended),
-        "",
+        *run_time_lines(results.parts, settings.ended),
         f"Commit: `{settings.commit}`. Retrieval: relevance floor {managed.retrieval_relevance_floor}, allowance "
         f"{managed.retrieval_allowance_tokens} tokens, clip window {managed.snippet_clip_chars} characters, "
         f"short queries under {managed.short_query_chars} characters; at most {managed.max_lookups_per_reply} "
         "lookups per reply.",
         "",
-        "Profiles: " + "; ".join(profile_line(p, evaluation.config) for p in profiles if p in evaluation.config.profiles)
+        "Profiles: " + "; ".join(profile_line(p, config) for p in profiles if p in config.profiles)
         + ".",
         "",
         "## Per profile",
@@ -573,11 +617,11 @@ def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
         "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for profile in profiles:
-        conversations = evaluation.turns.get(profile, [])
+        conversations = results.turns.get(profile, [])
         replies = [r for c in conversations for r in c]
         hits = [h for c in conversations for r in c[1:] if (h := r.cache_hit) is not None]
         own = [a for a in answers if a.profile == profile]
-        own_longmemeval = [a.reply for a in own if a.suite == "longmemeval"]
+        longmemeval_replies = [a.reply for a in own if a.suite == "longmemeval"]
         added = [a.added for a in own if a.added is not None]
         out.append(
             f"| {profile} | {recall_cell([a for a in own if a.suite == 'planted'])} | "
@@ -585,8 +629,8 @@ def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
             f"{empty_answers_cell(own, proxy_log)} | "
             f"{mean_cell([a.snippets for a in added])} | {mean_cell([a.lookups for a in added])} | "
             f"{median_cell([r.ttft_s for r in replies])} | "
-            f"{median_cell([r.ttft_s for r in own_longmemeval])} | "
-            f"{tokens_median_cell([r.processed_tokens for r in own_longmemeval])} | "
+            f"{median_cell([r.ttft_s for r in longmemeval_replies])} | "
+            f"{median_cell([r.processed_tokens for r in longmemeval_replies], digits=0)} | "
             f"{percent(mean_or_none(hits, 2))} | {loops_ended(replies, proxy_log)}/{len(replies)} | "
             f"{budget_cuts_cell([*replies, *(a.reply for a in own)], proxy_log)} |"
         )
@@ -621,9 +665,9 @@ def render(settings: Settings, evaluation: Evaluation, proxy_log: str) -> str:
         ),
         "",
     ]
-    if evaluation.failures:
+    if failures:
         out += ["## Failed conversations", ""]
-        out += [f"- {f.profile} / {f.source}: {f.error}" for f in evaluation.failures]
+        out += [f"- {f.profile} / {f.source}: {f.error}" for f in failures]
         out += [""]
     out += ["## Misses", ""]
     misses = [a for a in answers if a.correct is False]
@@ -666,44 +710,69 @@ def main() -> None:
         help="comma-separated managed profiles to run LongMemEval under, each in conversations of its own",
     )
     parser.add_argument("--skip-planted", action="store_true")
+    parser.add_argument(
+        "--resume", metavar="RUN_ID",
+        help="carry on an interrupted run (its report's id), with the options it started with",
+    )
     args = parser.parse_args()
     utf8_console()
 
     config = load_config(args.config)
-    proxy_log = LogTail(config.log_file("proxy"))
-    started = datetime.now()
-    run_id = f"{started:%Y%m%d-%H%M%S}"
+    commit = current_commit()
+    # What the run asks, which a resume must ask the same.
+    options = {name: getattr(args, name) for name in (
+        "profiles", "turn_effort", "question_effort", "filler_tokens", "longmemeval", "longmemeval_profiles",
+        "skip_planted",
+    )}
+    run_id = args.resume or f"{datetime.now():%Y%m%d-%H%M%S}"
+    path = results_path(config, run_id)
+    try:
+        if args.resume:
+            results = ResultsFile.resume(path, commit, options)
+        else:
+            results = ResultsFile.start(path, run_id, commit, options)
+    except (FileNotFoundError, FileExistsError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+    print(f"results: {path}" + (f" (part {results.part})" if args.resume else ""))
+
     with httpx.Client(timeout=1800) as client:
         proxy = Proxy(client, f"http://{config.proxy.host}:{config.proxy.port}")
-        evaluation = Evaluation(proxy, config, run_id, args.turn_effort, args.question_effort)
+        evaluation = Evaluation(proxy, config, results, args.turn_effort, args.question_effort,
+                                proxy_log=LogTail(config.log_file("proxy")))
         available = [m["id"] for m in client.get(f"{proxy.url}/v1/models").json()["data"]]
-        profiles = args.profiles.split(",") if args.profiles else available
-        if not args.skip_planted:
-            for profile in profiles:
-                for conversation in PLANTED:
-                    evaluation.attempt(profile, conversation.name, partial(
-                        evaluation.planted, profile, conversation, args.filler_tokens))
+        items: list[dict[str, Any]] = []
         if args.longmemeval:
             if not LONGMEMEVAL_PATH.exists():
                 raise SystemExit(f"{LONGMEMEVAL_PATH} is missing; see the README for the download.")
             items = longmemeval_subset(LONGMEMEVAL_PATH, args.longmemeval)
-            # One profile at a time, so each profile's conversations stay warm in the cache.
-            for profile in args.longmemeval_profiles.split(","):
-                for item in items:
-                    evaluation.attempt(profile, item["question_id"], partial(evaluation.longmemeval, profile, item))
-        print(f"judging {len(evaluation.answers)} answers")
-        judge(client, config.upstreams["main"].url, evaluation.answers)
+        evaluation.run(
+            planted_profiles=[] if args.skip_planted else args.profiles.split(",") if args.profiles else available,
+            filler_tokens=args.filler_tokens,
+            longmemeval_items=items,
+            longmemeval_profiles=args.longmemeval_profiles.split(",") if items else [],
+        )
+        time.sleep(1)  # let the proxy flush its log
+        evaluation.keep_proxy_log()
+        # Judged and reported from the results file: a resumed run's answers are all there.
+        recorded = results.read()
+        print(f"judging {len(recorded.answers)} answers")
+        judge(client, config.upstreams["main"].url, recorded.answers)
 
-    time.sleep(1)  # let the proxy flush its log
     settings = Settings(
         args.config, args.filler_tokens, args.turn_effort, args.question_effort, args.longmemeval,
-        commit=current_commit(), started=started, ended=datetime.now(),
+        commit=commit, ended=datetime.now(),
     )
     report_dir = Path("evals/reports")
     report_dir.mkdir(parents=True, exist_ok=True)
-    path = report_dir / f"recall-{run_id}.md"
-    path.write_text(render(settings, evaluation, proxy_log.read()), encoding="utf-8")
-    print(f"report: {path}")
+    report = report_dir / f"recall-{run_id}.md"
+    report.write_text(render(settings, config, recorded, evaluation.failures), encoding="utf-8")
+    print(f"report: {report}")
+
+
+def results_path(config: Config, run_id: str) -> Path:
+    """Where a run's results file goes: beside the store its conversations go to."""
+    store = config.store_path
+    return store.with_name(f"{store.stem}-recall-{run_id}.jsonl")
 
 
 if __name__ == "__main__":

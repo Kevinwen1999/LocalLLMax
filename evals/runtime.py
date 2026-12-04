@@ -115,6 +115,7 @@ class LogTail:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._start = path.stat().st_size if path.exists() else 0
+        self._new_from = self._start
 
     def read(self) -> str:
         if not self.path.exists():
@@ -122,6 +123,18 @@ class LogTail:
         with self.path.open("rb") as f:
             f.seek(self._start)
             return f.read().decode("utf-8", errors="replace")
+
+    def read_new(self) -> str:
+        """The whole lines written since the last `read_new` (or since this object was created);
+        a line still being written waits for the next call."""
+        if not self.path.exists():
+            return ""
+        with self.path.open("rb") as f:
+            f.seek(self._new_from)
+            written = f.read()
+        whole = written[: written.rfind(b"\n") + 1]
+        self._new_from += len(whole)
+        return whole.decode("utf-8", errors="replace")
 
 
 def stream_events(client: httpx.Client, url: str, body: dict[str, Any]) -> Iterator[dict[str, Any]]:
