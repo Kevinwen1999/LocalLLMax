@@ -118,7 +118,12 @@ LME_ITEM = {
     "haystack_sessions": [[{"role": "user", "content": "I parked on level 3."}, {"role": "assistant", "content": "Noted."}]],
     "haystack_dates": ["2023/05/20"],
 }
-LME_ITEM_2 = {**LME_ITEM, "question_id": "q2", "question": "What did I have for lunch?", "answer": "Soup"}
+# Two sessions too long to be fed in together: its history goes in two pieces.
+LME_ITEM_2 = {
+    **LME_ITEM, "question_id": "q2", "question": "What did I have for lunch?", "answer": "Soup",
+    "haystack_sessions": [[{"role": "user", "content": "I had soup. " + "Filler. " * 3000}]] * 2,
+    "haystack_dates": ["2023/05/21", "2023/05/22"],
+}
 
 # Completion ids no two fake replies share, across fakes too.
 COMPLETION_IDS = (f"chatcmpl-{n}" for n in itertools.count())
@@ -132,17 +137,20 @@ class FakeProxy:
     """The proxy's HTTP API as the eval uses it: streamed chats, background waits, snapshots,
     and transcripts whose question and reply carry snippets and lookups. Every reply streams
     `answer` (a delta) and ends with `finish`. With `log`, it writes a budget cut by the engine
-    there for every reply; with `killed_at`, the chat of that number (from 1) never returns."""
+    there for every reply. With `killed_at`, the chat of that number (from 1) never returns, and
+    the results file is kept as it stood then (see `shut_down`)."""
 
     def __init__(
         self, answer: dict[str, str] | None = None, finish: str = "stop", log: Path | None = None,
-        killed_at: int | None = None,
+        killed_at: int | None = None, results: Path | None = None,
     ) -> None:
         self.chats: list[tuple[str | None, dict[str, object]]] = []
         self.answer = answer or {"content": "Level 3."}
         self.finish = finish
         self.log = log
         self.killed_at = killed_at
+        self.results = results
+        self.results_at_kill = b""
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -150,6 +158,8 @@ class FakeProxy:
             body = json.loads(request.content)
             self.chats.append((request.headers.get("X-Conversation-Id"), body))
             if len(self.chats) == self.killed_at:
+                if self.results:
+                    self.results_at_kill = self.results.read_bytes()
                 raise Killed
             completion = next(COMPLETION_IDS)
             if self.log:
@@ -180,6 +190,12 @@ class FakeProxy:
     def asked(self) -> list[str]:
         """The last message of every chat: the question, on a chat that asked one."""
         return [str(body["messages"][-1]["content"]) for _, body in self.chats]  # type: ignore[index]
+
+
+def shut_down(fake: FakeProxy, results: Path) -> None:
+    """Leave the results file as a shutdown at the fake's kill would: what was on disk then (no
+    `finally` ran), and a record cut off halfway through writing."""
+    results.write_bytes(fake.results_at_kill + b'{"record": "answer", "profile": "qwen3.8-ma')
 
 
 def fake_evaluation(fake: FakeProxy, results: ResultsFile, log: Path | None = None) -> Evaluation:
@@ -217,12 +233,13 @@ def test_a_run_killed_between_two_answers_resumes_without_asking_the_first_again
     log = tmp_path / "proxy.log"
     log.touch()
     path = tmp_path / "results.jsonl"
-    # Each question: its history fed in (one chat), then the question. Killed at q2's question.
-    first = FakeProxy(log=log, killed_at=4)
+    # q1: its history in one piece, then the question. Killed at q2's second piece of history.
+    first = FakeProxy(log=log, killed_at=4, results=path)
     with pytest.raises(Killed):
         fake_evaluation(first, ResultsFile.start(path, "run", "abc1234", OPTIONS), log).run(
             longmemeval_items=[LME_ITEM, LME_ITEM_2], longmemeval_profiles=["qwen3.8-managed"]
         )
+    shut_down(first, path)
 
     second = FakeProxy(log=log)
     fake_evaluation(second, ResultsFile.resume(path, "def5678", OPTIONS), log).run(
@@ -240,23 +257,26 @@ def test_a_run_killed_between_two_answers_resumes_without_asking_the_first_again
     assert "| 2/2, 0 at a line end |" in report
     assert "in 2 parts" in report
     assert "Part 1:" in report and "1 answer, commit `abc1234`" in report
-    assert "Part 2:" in report and "1 answer, commit `def5678`" in report
+    assert "Part 2:" in report and "1 answer, commit `def5678`, resumed after qwen3.8-managed / q1" in report
 
 
 def test_a_planted_conversation_killed_between_two_questions_resumes_with_the_questions_left(
     tmp_path: Path,
 ) -> None:
     coding = next(c for c in PLANTED if c.name == "coding")
+    log = tmp_path / "proxy.log"
+    log.touch()
     path = tmp_path / "results.jsonl"
     # The conversation's turns, then its first question; killed at the second.
-    first = FakeProxy(killed_at=len(coding.turns) + 2)
+    first = FakeProxy(log=log, killed_at=len(coding.turns) + 2, results=path)
     with pytest.raises(Killed):
-        fake_evaluation(first, ResultsFile.start(path, "run", "abc1234", OPTIONS)).planted(
+        fake_evaluation(first, ResultsFile.start(path, "run", "abc1234", OPTIONS), log).planted(
             "qwen3.8-managed", coding, filler_tokens=10
         )
+    shut_down(first, path)
 
-    second = FakeProxy()
-    fake_evaluation(second, ResultsFile.resume(path, "abc1234", OPTIONS)).planted(
+    second = FakeProxy(log=log)
+    fake_evaluation(second, ResultsFile.resume(path, "abc1234", OPTIONS), log).planted(
         "qwen3.8-managed", coding, filler_tokens=10
     )
 
@@ -269,6 +289,10 @@ def test_a_planted_conversation_killed_between_two_questions_resumes_with_the_qu
     assert [a.question for a in results.answers] == [fact.question for fact in coding.facts]
     # The turns count once, from the latest replay.
     assert [len(c) for c in results.turns["qwen3.8-managed"]] == [len(coding.turns)]
+    # Every reply's budget cut counts, the first answer's logged before the kill among them.
+    report = render(SETTINGS, CONFIG, results)
+    replies = len(coding.turns) + len(coding.facts)
+    assert f"| {replies}/{replies}, 0 at a line end |" in report
 
 
 def test_a_run_s_options_must_be_the_same_to_resume_it(results_file: ResultsFile) -> None:
@@ -391,7 +415,10 @@ def test_a_resumed_run_s_time_leaves_out_the_time_it_was_stopped() -> None:
     report = render(settings, CONFIG, results)
 
     # 3h 10m, then 5h 0m.
-    assert "Run: started 2026-12-04 09:00, ended 2026-12-04 19:00, took 8h 10m, in 2 parts." in report
+    assert (
+        "Run: started 2026-12-04 09:00, ended 2026-12-04 19:00, took 8h 10m running (the time between parts "
+        "left out), in 2 parts."
+    ) in report
     assert "Part 1: 2026-12-04 09:00 to its last record at 2026-12-04 12:10, 63 answers" in report
     assert "Part 2: 2026-12-04 14:00 to 2026-12-04 19:00, 40 answers" in report
 

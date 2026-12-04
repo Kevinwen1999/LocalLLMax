@@ -78,6 +78,9 @@ class RunPart:
     answers: int
     # The code the part ran.
     commit: str
+    # For a resumed part, the last answer before it, as "profile / source"; None for the first
+    # part, or a resume before any answer.
+    resumed_after: str | None = None
 
 
 @dataclass
@@ -149,17 +152,19 @@ class ResultsFile:
         part: dict[str, Any] = {}
         for record in self._records():
             at = datetime.fromisoformat(record["at"])
-            kind = record["record"]
-            if kind in ("started", "resumed"):
+            what = record["record"]
+            if what in ("started", "resumed"):
                 if part:
                     results.parts.append(RunPart(**part))
-                part = {"started": at, "answers": 0, "commit": record["commit"]}
-            elif kind == "turns":
+                last = results.answers[-1] if results.answers else None
+                part = {"started": at, "answers": 0, "commit": record["commit"],
+                        "resumed_after": f"{last.profile} / {last.source}" if what == "resumed" and last else None}
+            elif what == "turns":
                 turns[record["profile"], record["source"]] = [Reply(**reply) for reply in record["replies"]]
-            elif kind == "answer":
+            elif what == "answer":
                 results.answers.append(_answer(record))
                 part["answers"] += 1
-            elif kind == "proxy_log":
+            elif what == "proxy_log":
                 log.append(record["lines"])
             part["last_record"] = at
         results.parts.append(RunPart(**part))

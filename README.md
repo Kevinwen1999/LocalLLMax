@@ -390,7 +390,7 @@ The resumed run skips every question already answered. A LongMemEval history tha
 fed in starts again from the beginning, in a new conversation. A planted conversation cut off
 between its questions is replayed, and only the questions left are asked. The judging and the
 report use every answer in the file, from both parts. The report's header says when each part
-ran. Planted turns' time to first token and cache hits can differ across the restart, because
+ran and which answer the resume came after; the run's duration leaves out the time between parts. Planted turns' time to first token and cache hits can differ across the restart, because
 the engine's cache starts cold.
 
 The recall runs written up in `docs/research/` used `eval-baseline.toml` and `eval-v2.toml`:
