@@ -377,6 +377,22 @@ many of those were cut at a line end (from the proxy log's `thinking budget reac
 are stored like any others, so point `up` at a config with its own `[store] path` to keep them
 out of your own.
 
+A full run takes hours, so each answer is written down as it comes. It goes in the run's results
+file beside the store (for `data/eval-v2.db`, `data/eval-v2-recall-<run id>.jsonl`, the run id
+being the report's). If a run is cut short, bring `up` back and resume it with the same options
+it started with, plus `--resume`:
+
+```powershell
+.\.venv\Scripts\python -m evals.recall --config eval-v2.toml --longmemeval 30 --resume 20261204-090000
+```
+
+The resumed run skips every question already answered. A LongMemEval history that was only half
+fed in starts again from the beginning, in a new conversation. A planted conversation cut off
+between its questions is replayed, and only the questions left are asked. The judging and the
+report use every answer in the file, from both parts. The report's header says when each part
+ran. Planted turns' time to first token and cache hits can differ across the restart, because
+the engine's cache starts cold.
+
 The recall runs written up in `docs/research/` used `eval-baseline.toml` and `eval-v2.toml`:
 `localllmax.toml` as it stood for the v1 baseline, each with its own store. Add a profile a new
 run needs to the config of the runs it compares with.
@@ -412,7 +428,9 @@ of the commit, and stops it after:
 ```
 
 Everything after `recall`, `runtime` or `benchmark` goes to that eval. The config is this checkout's, so
-the engine, models, store and logs are this checkout's files too.
+the engine, models, store and logs are this checkout's files too. So is the recall eval's results
+file, which sits beside the store. A recall run cut short resumes the same way, with `--resume <run id>`
+after `recall`.
 
 - **The report:** the one the eval wrote is copied to `evals/reports/`. Reports committed at the commit are not, so a report corrected since isn't overwritten.
 - **`up`'s own output:** it goes to a log of the run's own, `logs/up-<commit>-<time>.log`, which no later run overwrites. The run prints its path at the start and the end.
