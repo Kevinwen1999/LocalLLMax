@@ -136,3 +136,20 @@ def test_out_of_range_retrieval_settings_are_refused(tmp_path: Path, setting: st
 
     with pytest.raises(ValueError, match=message):
         load_config(config_file)
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        ('ultra = "xhigh"', "names unknown thinking level 'ultra'"),
+        ('off = "low"', "thinking level 'off' has no thinking to tell"),
+        ("high = 3", "must be the template's name for the level"),
+        ('high = ""', "must be the template's name for the level"),
+    ],
+)
+def test_a_template_effort_table_that_cant_apply_is_refused(tmp_path: Path, table: str, message: str) -> None:
+    config_file = tmp_path / "localllmax.toml"
+    config_file.write_text(BASE_CONFIG + f"\n[thinking.template_effort]\n{table}\n")
+
+    with pytest.raises(ValueError, match=message):
+        load_config(config_file)

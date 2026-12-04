@@ -21,6 +21,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+# The `reasoning_effort` values Qwen3.8's chat template takes; it raises on any other.
+QWEN38_TEMPLATE_EFFORTS = frozenset({"low", "medium", "xhigh"})
+
 
 @dataclass
 class HeldStream:
@@ -61,6 +64,8 @@ class FakeLlamaServer:
     paths: list[str] = field(default_factory=list)
     control_calls: list[dict[str, Any]] = field(default_factory=list)
     control_status: int = 200
+    # Each /apply-template request, in order: how the proxy had a prompt rendered to count it.
+    template_requests: list[dict[str, Any]] = field(default_factory=list)
     # 503 is what llama-server answers on /health while it loads the model.
     health_status: int = 200
     max_in_flight: int = 0
@@ -142,6 +147,9 @@ class FakeLlamaServer:
         """A stand-in chat template: the tools on one line, then each message as its role, text and
         reasoning on one line."""
         body = await request.json()
+        self.template_requests.append(body)
+        if (refusal := _template_refusal(body)) is not None:
+            return refusal
         last = body["messages"][-1] if body["messages"] else {}
         if last.get("role") == "assistant" and last.get("tool_calls"):
             # llama-server takes a final assistant message as a prefill to continue, and refuses
@@ -197,7 +205,7 @@ class FakeLlamaServer:
     async def _generate(self, request: Request) -> Response:
         self.requests.append(await request.json())
         self.paths.append(request.url.path)
-        if (refusal := _continuation_refusal(self.requests[-1])) is not None:
+        if (refusal := _template_refusal(self.requests[-1]) or _continuation_refusal(self.requests[-1])) is not None:
             return refusal
         if not self._replies:
             return JSONResponse({"error": {"message": "fake: no reply scripted"}}, status_code=500)
@@ -229,6 +237,17 @@ class FakeLlamaServer:
                 yield sse(event)
             if done:
                 yield b"data: [DONE]\n\n"
+
+
+def _template_refusal(body: dict[str, Any]) -> Response | None:
+    """How llama-server b12835 with Qwen3.8's chat template treats a `reasoning_effort` in
+    `chat_template_kwargs` (docs/research/llama-cpp-qwen35-runtime-facts.md): the template raises on
+    any value but low, medium and xhigh, and the server answers 500. None for any other request."""
+    effort = (body.get("chat_template_kwargs") or {}).get("reasoning_effort")
+    if effort is None or effort in QWEN38_TEMPLATE_EFFORTS:
+        return None
+    message = f"Jinja Exception: Unexpected reasoning effort {effort!r}"
+    return JSONResponse({"error": {"code": 500, "message": message, "type": "server_error"}}, status_code=500)
 
 
 def _continuation_refusal(body: dict[str, Any]) -> Response | None:

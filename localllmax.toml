@@ -126,6 +126,14 @@ low = 1024
 medium = 4096
 high = 12288
 
+# Each thinking level's name in the model's chat template (its `reasoning_effort`), so the model
+# is told its level as well as held to it (README "Thinking levels", ADR 0009). This table
+# replaces the default whole: a level left out is left to the template.
+[thinking.template_effort]
+low = "low"
+medium = "medium"
+high = "xhigh"
+
 # Profiles are chosen by the model name a harness selects (ADR 0004).
 [profiles."qwen3.8-passthrough"]
 kind = "passthrough"

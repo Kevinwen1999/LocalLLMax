@@ -70,7 +70,18 @@ logging `gave up waiting for the generation slot: the harness left`.
 Each profile has a default thinking level (`off`, `low`, `medium` or `high`), and a harness can
 pick another with `reasoning_effort` (Messages also takes `thinking` and `output_config.effort`).
 Each level is a reasoning budget in tokens, set under `[thinking.levels]` in `localllmax.toml`.
-When the budget runs out, the model is nudged to stop thinking and answer.
+When the budget runs out, the model is given the budget message, which closes its thinking, and
+it answers.
+
+The model is also told its level, in its chat template's words: `[thinking.template_effort]`
+names each level's `reasoning_effort` for the template. For Qwen3.8 that is `low` → `low` ("keep
+your thinking brief"), `medium` → `medium` (no instruction), `high` → `xhigh` ("think carefully…
+consider plausible alternatives"). Left unset, the template would tell every level `xhigh`'s
+words. A table you configure replaces this one whole, and a level it leaves out is left to the
+template. A `reasoning_effort` a harness puts in its own `chat_template_kwargs` is dropped: only
+the level tells the template (ADR 0009). The template writes the instruction at the very start of the prompt, so changing the
+level partway through a conversation reprocesses the whole prompt once; a level held for the
+conversation costs nothing.
 
 A harness's **output cap** (`max_tokens`, or `max_completion_tokens` on Chat Completions)
 counts thinking as well as the answer. So when thinking is on and the harness sends a cap, the

@@ -350,6 +350,19 @@ async def test_tool_definitions_count_towards_the_trigger(
     assert (await conversation_details(proxy, conversation))["summary"] == SUMMARY
 
 
+async def test_the_prompt_is_sized_with_the_thinking_level_the_model_is_told(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer
+) -> None:
+    # The template writes the level into the system message, so it counts towards the trigger.
+    engine.reply_json(completion(answer(1)["content"], thinking(1)))
+
+    await send(proxy, None, [SYSTEM, question(1)], reasoning_effort="low")
+    await wait_for_background(proxy)
+
+    assert engine.template_requests
+    assert all(r["chat_template_kwargs"] == {"reasoning_effort": "low"} for r in engine.template_requests)
+
+
 async def test_removed_messages_too_long_for_one_pass_are_folded_in_several(
     tmp_path: Path, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
