@@ -151,4 +151,4 @@ The other two (current runs 2 and 3) start after a line's first character, `"` o
 
 The proxy asks the engine to end the thinking when it sees the line end (#61). The engine keeps generating while that request travels, so a token or two more lands first. This is likely why, though not confirmed.
 
-The message still reads as a sentence, and the governor still detects it. But #61's aim, a cut that doesn't split a thought, is only nearly met. It is a candidate for its own ticket.
+The message still reads as a sentence, and the governor still detects it. But #61's aim, a cut that doesn't split a thought, is only nearly met. Filed as #72.
