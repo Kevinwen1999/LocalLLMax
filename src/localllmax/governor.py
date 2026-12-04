@@ -137,6 +137,12 @@ def _engine_fields(
     thinking_fields: dict[str, Any]
     if budget:
         thinking_fields = {"reasoning_budget_tokens": budget, "reasoning_budget_message": thinking.budget_message}
+        if effort := thinking.template_effort.get(level):
+            # Rendered into the system message: a level change changes the prompt's stable start.
+            thinking_fields["chat_template_kwargs"] = {
+                **(body.get("chat_template_kwargs") or {}),
+                "reasoning_effort": effort,
+            }
         if body.get("stream"):
             # The loop detector ends thinking through the engine's control endpoint, which
             # only works while the proxy is reading a stream.
@@ -152,10 +158,12 @@ def prepare_request(profile: Profile, thinking: ThinkingSettings, body: dict[str
     """A Chat Completions request as the engine should see it.
 
     Sampler defaults for the thinking level fill gaps. The thinking level travels as a
-    reasoning budget, or as `enable_thinking: false` when off. With an output cap, the budget
-    shrinks to leave the answer room within it; the cap itself is sent as is. `reasoning_effort` is consumed
-    here, not forwarded: the Qwen3.8 template rejects most values and writes the rest into
-    the system message, which would force a full reprocess whenever it changed (ADR 0002).
+    reasoning budget, plus the level's name in the chat template (`template_effort`), or as
+    `enable_thinking: false` when off. With an output cap, the budget shrinks to leave the
+    answer room within it; the cap itself is sent as is. The harness's `reasoning_effort` is
+    consumed here, not forwarded: the Qwen3.8 template rejects most of its values. The
+    template writes the level it is told into the system message, so a change of level
+    reprocesses the whole prompt once (ADR 0002); a level held for a conversation costs nothing.
     The model name maps to the engine's. Nothing else changes.
     """
     level = _reasoning_effort_level(body) or profile.default_thinking_level
@@ -179,7 +187,7 @@ def prepare_messages_request(profile: Profile, thinking: ThinkingSettings, body:
     an enabled budget picks the smallest level that covers it), then `output_config.effort`.
     All three are consumed: the engine would turn them into its own budget or
     `reasoning_effort`, bypassing the governor. As on Chat Completions, the level's budget
-    shrinks to leave the answer room within `max_tokens`.
+    shrinks to leave the answer room within `max_tokens`, and the template is told the level.
     """
     level = _messages_level(profile, thinking, body)
     cap = _output_cap(body, MESSAGES_CAP_FIELDS)

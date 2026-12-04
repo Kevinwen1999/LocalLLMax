@@ -144,6 +144,7 @@ async def test_the_engine_receives_the_harness_request_plus_governor_and_sampler
         "temperature": 1.0,
         "top_p": 0.95,
         "top_k": 20,
+        "chat_template_kwargs": {"reasoning_effort": "medium"},
         "extra_params": {
             "seed": 7,
             "min_p": 0.0,
@@ -203,6 +204,35 @@ async def test_harness_thinking_level_overrides_the_profile_default(
     assert sent["extra_params"]["reasoning_budget_tokens"] == budget
     # Forwarded, these would become the engine's own budget or reasoning_effort.
     assert "reasoning_effort" not in sent
+
+
+@pytest.mark.parametrize(
+    ("override", "template_effort"),
+    [
+        ({"reasoning_effort": "low"}, "low"),
+        ({"output_config": {"effort": "medium"}}, "medium"),
+        ({"thinking": {"type": "enabled", "budget_tokens": 10000}}, "xhigh"),
+    ],
+)
+async def test_the_model_is_told_its_thinking_level_in_its_chat_templates_words(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, override: dict[str, Any], template_effort: str
+) -> None:
+    engine.reply_json(MESSAGE)
+
+    await proxy.post(
+        "/v1/messages",
+        json={
+            "model": "qwen3.8-passthrough",
+            "max_tokens": 32000,
+            "messages": MESSAGES,
+            "chat_template_kwargs": {"preserve_thinking": True},
+            **override,
+        },
+    )
+
+    [sent] = engine.requests
+    # At the top level, where the engine's Messages endpoint reads it.
+    assert sent["chat_template_kwargs"] == {"preserve_thinking": True, "reasoning_effort": template_effort}
     assert "output_config" not in sent
 
 

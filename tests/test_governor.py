@@ -49,9 +49,32 @@ async def test_harness_reasoning_effort_overrides_the_profile_level(
 
     [sent] = engine.requests
     assert sent["reasoning_budget_tokens"] == budget
-    # The Qwen3.8 template rejects most effort values and writes the rest into the system
-    # message, so the level travels only as a budget.
+    # The Qwen3.8 template rejects most effort values, so the harness's own never reaches it.
     assert "reasoning_effort" not in sent
+
+
+@pytest.mark.parametrize(
+    ("level", "template_effort"), [("low", "low"), ("medium", "medium"), ("high", "xhigh")]
+)
+async def test_the_model_is_told_its_thinking_level_in_its_chat_templates_words(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, level: str, template_effort: str
+) -> None:
+    engine.reply_json(COMPLETION)
+
+    await proxy.post(
+        "/v1/chat/completions",
+        json={
+            "model": "qwen3.8-passthrough",
+            "messages": MESSAGES,
+            "reasoning_effort": level,
+            "chat_template_kwargs": {"preserve_thinking": True},
+        },
+    )
+
+    [sent] = engine.requests
+    # Qwen3.8's template writes low's and xhigh's instructions into the system message, and
+    # none for medium; left unset it would tell every level xhigh's "think carefully".
+    assert sent["chat_template_kwargs"] == {"preserve_thinking": True, "reasoning_effort": template_effort}
 
 
 @pytest.mark.parametrize("reasoning_effort", ["none", "minimal"])
@@ -306,7 +329,7 @@ async def test_the_reasoning_budget_shrinks_to_leave_room_for_the_answer_within_
     assert sent["reasoning_budget_tokens"] == budget
     # The harness's cap reaches the engine as sent, and thinking stays on.
     assert sent.get("max_tokens") == cap
-    assert "chat_template_kwargs" not in sent
+    assert "enable_thinking" not in sent.get("chat_template_kwargs", {})
 
 
 async def test_the_smaller_of_both_chat_completions_caps_sets_the_room_for_the_answer(
@@ -477,3 +500,21 @@ async def test_thinking_levels_come_from_config(tmp_path: Path, engine: FakeLlam
 
     [sent] = engine.requests
     assert sent["reasoning_budget_tokens"] == 9000
+
+
+@pytest.mark.parametrize(("level", "template_effort"), [("low", None), ("medium", None), ("high", "max")])
+async def test_a_configured_template_effort_table_replaces_the_default_one(
+    tmp_path: Path, engine: FakeLlamaServer, level: str, template_effort: str | None
+) -> None:
+    # Another model's template, which knows only one effort name: the levels it doesn't list
+    # are left to the template, not told Qwen3.8's names.
+    config = BASE_CONFIG + '\n[thinking.template_effort]\nhigh = "max"\n'
+    engine.reply_json(COMPLETION)
+
+    async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=config) as proxy:
+        await proxy.post(
+            "/v1/chat/completions", json={"model": "qwen3.8-passthrough", "messages": MESSAGES, "reasoning_effort": level}
+        )
+
+    [sent] = engine.requests
+    assert sent.get("chat_template_kwargs", {}).get("reasoning_effort") == template_effort

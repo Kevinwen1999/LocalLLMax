@@ -539,6 +539,22 @@ async def test_an_answer_retry_that_calls_lookup_is_answered_with_its_thinking_c
     assert retry["reasoning_budget_tokens"] == after_lookup["reasoning_budget_tokens"] == first["reasoning_budget_tokens"] - 4
 
 
+async def test_every_round_of_a_reply_tells_the_model_the_same_thinking_level(
+    proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
+) -> None:
+    # Rendered into the system message, so a round telling it differently would reprocess the
+    # whole prompt instead of extending the cached one.
+    history = [*await compacted(proxy, engine, worker), ASK_AGAIN]
+    engine.reply_json(completion("", "Need maybe a tool.", "chatcmpl-empty"))
+    engine.reply_json(calls(lookup("relay port"), thought="Need maybe a tool."))
+    engine.reply_json(answered(LOOKED_UP_ANSWER))
+
+    await send(proxy, None, history, reasoning_effort="low")
+
+    rounds = engine.requests[-3:]  # the empty answer, its retry, and the round after its lookup
+    assert [r["chat_template_kwargs"] for r in rounds] == [{"reasoning_effort": "low"}] * 3
+
+
 async def test_a_streamed_reply_s_harness_tool_calls_arrive_whole_and_a_discarded_one_never_does(
     proxy: httpx.AsyncClient, engine: FakeLlamaServer, worker: FakeLlamaServer
 ) -> None:
