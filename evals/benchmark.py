@@ -25,10 +25,9 @@ from pathlib import Path
 
 import httpx
 
-from evals.recall import budget_cuts, current_commit, logged_replies
+from evals.recall import budget_cuts, current_commit, loop_ended_replies
 from evals.runtime import LogTail, Reply, read_reply, stream_events, utf8_console
 from localllmax.config import load_config
-from localllmax.governor import LOOP_ENDED_LOG
 
 DEFAULT_PROMPT = Path("evals/prompts/hydropulse-launch.md")
 DEFAULT_PROFILE = "qwen3.8-passthrough"
@@ -63,7 +62,7 @@ def replay(client: httpx.Client, proxy: str, prompt: str, profile: str, effort: 
 
 def render(settings: BenchmarkSettings, runs: list[Reply], proxy_log: str) -> str:
     cuts = {completion: CUT_WORDS.get(cut, "yes") for completion, cut in budget_cuts(proxy_log).items()}
-    loops = logged_replies(proxy_log, LOOP_ENDED_LOG, "completion=")
+    loop_ended = loop_ended_replies(proxy_log)
     out = [
         f"# Benchmark {datetime.now():%Y-%m-%d %H:%M}",
         "",
@@ -85,7 +84,7 @@ def render(settings: BenchmarkSettings, runs: list[Reply], proxy_log: str) -> st
         ttft = "-" if run.ttft_s is None else f"{run.ttft_s:.2f}"
         out.append(
             f"| {number} | {ttft} | {run.total_s:.0f} | {len(run.reasoning)} | {len(run.content)} | "
-            f"{cuts.get(run.completion_id or '', 'no')} | {'yes' if run.completion_id in loops else 'no'} |"
+            f"{cuts.get(run.completion_id or '', 'no')} | {'yes' if run.completion_id in loop_ended else 'no'} |"
         )
     for number, run in enumerate(runs, 1):
         out += [

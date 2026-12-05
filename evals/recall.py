@@ -538,8 +538,14 @@ def logged_replies(proxy_log: str, marker: str, id_after: str) -> set[str]:
     return set(logged_lines(proxy_log, marker, id_after))
 
 
+def loop_ended_replies(proxy_log: str) -> set[str]:
+    """The completion ids of the replies whose thinking the thinking governor ended as a loop, as
+    the proxy logs them."""
+    return logged_replies(proxy_log, LOOP_ENDED_LOG, "completion=")
+
+
 def loops_ended(replies: Iterable[Reply], proxy_log: str) -> int:
-    ended = logged_replies(proxy_log, LOOP_ENDED_LOG, "completion=")
+    ended = loop_ended_replies(proxy_log)
     return sum(1 for reply in replies if reply.completion_id in ended)
 
 
