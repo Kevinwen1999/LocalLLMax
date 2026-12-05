@@ -74,14 +74,18 @@ When the budget runs out, the model is given the budget message, which closes it
 it answers.
 
 On a streamed reply the thinking doesn't stop mid-sentence: once the budget is spent, the proxy
-ends it at the first line end, through the engine's control endpoint. The engine finishes the
-token it is generating when the call arrives, so the budget message usually follows the next
-line's first token (`…PRIME\n73 Considering the limited time…`). The engine may think up to
+ends it at the first line end, through the engine's control endpoint. The cut lands at that line
+end or a token or two past it: the engine goes on decoding until the call reaches it (about
+34 ms, close to one decode step for Qwen3.8-27B), most likely the token already under way when the
+line end reached the proxy and sometimes one more. So the budget message follows the next line's first word or two
+(`…\nThen Considering the limited time…`; docs/research/line-end-cut-2026-12-04.md). The engine may think up to
 `line_end_wait_tokens` (default 200) past the budget, and cuts it there if no line has ended;
 that wait never comes out of the answer room. A reply that isn't streamed is cut at the budget,
 as is every reply with `line_end_wait_tokens = 0`. In a managed reply with lookups, a round that
 starts with the budget already spent gets no wait. The proxy logs each cut as `thinking budget
-reached`, ending `cut=line_end` or `cut=engine`. If the engine refuses to end the thinking, the
+reached`, with `cut=line_end` (the cut was asked for at a line end) or `cut=engine`. A line-end
+cut also logs `control_ms`, the control call's time, and `past_line_end`, the reasoning that got
+past the line end before the budget message. If the engine refuses to end the thinking, the
 proxy logs a warning and leaves the cut to the engine.
 
 The model is also told its level, in its chat template's words: `[thinking.template_effort]`
@@ -373,7 +377,7 @@ questions' median time to first token, the median of their processed prompt toke
 counts each profile's empty answers, including those the answer retry then got an answer for
 (found by the retry's line in the proxy log), and how many reached the harness empty, and its
 budget cuts: the planted turns and answers whose thinking the reasoning budget ended, with how
-many of those were cut at a line end (from the proxy log's `thinking budget reached` lines). The eval's conversations
+many of those were cut at a line end, or a token or two past it (from the proxy log's `thinking budget reached` lines). The eval's conversations
 are stored like any others, so point `up` at a config with its own `[store] path` to keep them
 out of your own.
 
@@ -414,7 +418,7 @@ banned topics) whose thinking a medium budget cuts. With `up` running:
 
 Each run sends the prompt alone, streamed, as a harness would. The report gives each run's time
 to first token, the size of its thinking and answer, and whether the budget cut its thinking (at
-a line end or by the engine) or the loop detector ended it, then each run's whole thinking and
+a line end, or a token or two past it, or by the engine) or the loop detector ended it, then each run's whole thinking and
 answer. A prompt there is fixed once committed: change it, and earlier reports stop comparing.
 
 ## An eval at a past commit

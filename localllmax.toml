@@ -106,8 +106,9 @@ max_lookups_per_reply = 3
 # Keep the leading space and no trailing newline: other edges tokenize differently when the
 # next turn re-renders the history, which breaks cache reuse (docs/research/runtime-eval-2026-11-28.md).
 budget_message = " Considering the limited time by the user, I have to give the solution based on the thinking directly now."
-# On a streamed reply, the thinking ends at the first line end once the budget is spent, so the
-# budget message doesn't land mid-sentence; the engine cuts it this many tokens past the budget
+# On a streamed reply, the thinking ends at the first line end once the budget is spent (or a
+# token or two after it, decoded while the engine is asked to stop), so the budget message
+# doesn't land mid-sentence; the engine cuts it this many tokens past the budget
 # if no line ends by then (never into the answer room). 0 cuts at the budget, as without streaming.
 line_end_wait_tokens = 200
 # A harness's output cap (max_tokens) counts thinking too. With thinking on and a cap, the

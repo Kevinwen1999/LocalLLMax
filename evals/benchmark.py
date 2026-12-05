@@ -6,12 +6,12 @@
 Needs `python -m localllmax up` running, with the same config (or run it at a past commit with
 `python -m evals.at_commit <commit> benchmark`, for a commit that has this eval and its prompts,
 from #63 on). Each run sends the prompt alone, as the first user message of a new conversation,
-streamed, so the proxy ends the thinking at a line end as it does for a harness. The prompts in evals/prompts/ are fixed: change one and earlier reports no longer
+streamed, so the proxy ends the thinking at a line end (or a token or two past it) as it does for a harness. The prompts in evals/prompts/ are fixed: change one and earlier reports no longer
 compare.
 
 The report in evals/reports/ gives, for each run, its time to first token, the size of its
-thinking and answer, and whether the reasoning budget cut its thinking (at a line end, or by the
-engine) or the loop detector ended it, from the proxy log. Then each run's whole thinking and
+thinking and answer, and whether the reasoning budget cut its thinking (at a line end or a token
+or two past it, or by the engine) or the loop detector ended it, from the proxy log. Then each run's whole thinking and
 answer, to read: a budget message's effect on the answer is judged there, not counted.
 """
 
@@ -75,7 +75,8 @@ def render(settings: BenchmarkSettings, runs: list[Reply], proxy_log: str) -> st
         "",
         "## Runs",
         "",
-        "Budget cut and loop ended are read from the proxy log, by each reply's completion id.",
+        "Budget cut and loop ended are read from the proxy log, by each reply's completion id. A cut at a "
+        "line end lands there or a token or two past it.",
         "",
         "| Run | TTFT (s) | Total (s) | Thinking (chars) | Answer (chars) | Budget cut | Loop ended |",
         "|---|---|---|---|---|---|---|",

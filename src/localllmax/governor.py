@@ -328,8 +328,10 @@ class RoundLimits:
 class ThinkingWatcher:
     """Watches one reply's reasoning, across its lookup rounds: reports a loop (at most once,
     streams only), reports the first line end once the reasoning budget is spent (streams only,
-    once per round), and logs when the budget ran out and where the thinking was cut. Its
-    completion id is the round now generating, the one to end thinking in."""
+    once per round), and logs when the budget ran out and where the thinking was cut. A cut asked
+    for at a line end lands there or a token or two past it, decoded while the request to end the
+    thinking was on its way (docs/research/line-end-cut-2026-12-04.md). Its completion id is the
+    round now generating, the one to end thinking in."""
 
     def __init__(
         self,
@@ -357,6 +359,8 @@ class ThinkingWatcher:
         # engine took the request.
         self._line_end_asked = False
         self._ended_at_line_end = False
+        # How long the engine took to answer that request: it goes on generating meanwhile.
+        self._control_ms: int | None = None
         self.completion_id: str | None = None
 
     async def observe(self, event: dict[str, Any]) -> bool:
@@ -384,7 +388,8 @@ class ThinkingWatcher:
         if self._reasoning_events < self._prepared.budget_tokens * LINE_END_COUNTING_FROM:
             return False  # far from the budget: counted at a later line end, all at once
         # Decided without waiting on the tokenizer: the engine goes on generating meanwhile, and
-        # the thinking should end right after this line end. The reasoning is counted exactly
+        # the thinking is to end right after this line end (it lands there or a token or two
+        # later, those decoded before the request reaches the engine). The reasoning is counted exactly
         # through the last line end checked, plus about a token per event since.
         if self._counted_tokens + self._uncounted_events >= self._prepared.budget_tokens:
             self._line_end_asked = self._ended_at_line_end = True
@@ -398,6 +403,11 @@ class ThinkingWatcher:
         engine's own. Not asked again in this round."""
         self._ended_at_line_end = False
 
+    def end_taken(self, control_ms: int) -> None:
+        """The engine took the request to end the thinking, answering in `control_ms`. What it
+        generated meanwhile still comes before the budget message, past the line end."""
+        self._control_ms = control_ms
+
     def observe_completion(self, payload: dict[str, Any]) -> None:
         """Take a whole non-streamed reply. Only the budget can be noticed: it's too late to end a loop."""
         self._note_id(payload)
@@ -408,8 +418,9 @@ class ThinkingWatcher:
         # The generation now running: across a reply's lookup rounds, the latest round's.
         now = completion_id(payload) or self.completion_id
         if now != self.completion_id:
-            # A new round, watched afresh: past the budget its thinking ends at a line end too.
+            # A new round, watched afresh: past the budget its thinking is ended at a line end too.
             self._line_end_asked = self._ended_at_line_end = False
+            self._control_ms = None
             if self._loop_ended:
                 # A loop ended in an earlier round: a loop in this one is ended too, and the
                 # ended one's repeats don't count against it.
@@ -426,8 +437,20 @@ class ThinkingWatcher:
         if not (self._budget_reported or self._loop_ended) and marker and marker in self._window:
             self._budget_reported = True
             # Where the thinking was ended: at the line end the proxy waited for, or by the engine
-            # at its own limit (the budget, plus the wait on a stream).
-            self._log_intervention(BUDGET_REACHED_LOG, cut="line_end" if self._ended_at_line_end else "engine")
+            # at its own limit (the budget, plus the wait on a stream). A line-end cut lands at the
+            # line end or a token or two past it, decoded before the request to end the thinking
+            # reached the engine: logged with the request's time.
+            if not self._ended_at_line_end:
+                self._log_intervention(BUDGET_REACHED_LOG, cut="engine")
+                return
+            # Up to the message as written, its leading space included, where it's whole in view.
+            message_at = self._window.find(self._settings.budget_message)
+            before = self._window[: message_at if message_at >= 0 else self._window.index(marker)]
+            past_line_end = before[before.rfind("\n") + 1 :]
+            control_ms = "-" if self._control_ms is None else str(self._control_ms)
+            self._log_intervention(
+                BUDGET_REACHED_LOG, cut="line_end", details=f"control_ms={control_ms} past_line_end={past_line_end!r}"
+            )
 
     def _looping(self) -> bool:
         detector = self._settings.loop_detector
@@ -435,11 +458,11 @@ class ThinkingWatcher:
             return False
         return self._window.count(self._window[-detector.run_chars :]) >= detector.repeats
 
-    def _log_intervention(self, what: str, cut: str | None = None) -> None:
+    def _log_intervention(self, what: str, cut: str | None = None, details: str = "") -> None:
         # Token counts arrive at the end of the reply; the usage log line for the same
         # completion id carries them.
         log.info(
-            "%s profile=%s completion=%s level=%s budget_tokens=%d reasoning_chars=%d%s",
+            "%s profile=%s completion=%s level=%s budget_tokens=%d reasoning_chars=%d%s%s",
             what,
             self._profile_name,
             self.completion_id,
@@ -447,5 +470,6 @@ class ThinkingWatcher:
             self._prepared.budget_tokens,
             self._reasoning_chars,
             "" if cut is None else f" cut={cut}",
+            f" {details}" if details else "",
         )
 

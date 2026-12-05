@@ -1,5 +1,7 @@
 """Where a streamed reply's thinking ends when its reasoning budget runs out: at the first line end
-once the budget is spent, or, with none within `line_end_wait_tokens`, where the engine cuts it."""
+once the budget is spent (on a real engine, or a token or two past it: the fake engine streams a
+fixed reply, so what gets past is whatever the test puts there), or, with none within
+`line_end_wait_tokens`, where the engine cuts it."""
 
 from __future__ import annotations
 
@@ -95,7 +97,20 @@ async def test_thinking_ended_at_a_line_end_is_logged_once_as_cut_there(
     await ask(tmp_path, engine, f"{numbered_words(1, 12)}\n{BUDGET_MESSAGE}")
 
     [logged] = [r.getMessage() for r in caplog.records if "thinking budget reached" in r.getMessage()]
-    assert logged.endswith("cut=line_end")
+    # Right at the line end: nothing got past it.
+    assert re.search(r" cut=line_end control_ms=\d+ past_line_end=''$", logged)
+
+
+async def test_a_line_end_cut_logs_the_reasoning_that_got_past_the_line_end_and_the_control_call_s_time(
+    tmp_path: Path, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="localllmax")
+    # A token the engine decoded while the proxy's call to end the thinking was on its way.
+    await ask(tmp_path, engine, f"{numbered_words(1, 12)}\nw13 {BUDGET_MESSAGE}")
+
+    [logged] = [r.getMessage() for r in caplog.records if "thinking budget reached" in r.getMessage()]
+    # The token, not the space the budget message starts with.
+    assert re.search(r" cut=line_end control_ms=\d+ past_line_end='w13 '$", logged)
 
 
 async def test_thinking_the_engine_won_t_end_at_a_line_end_is_logged_as_cut_by_the_engine(

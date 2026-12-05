@@ -27,7 +27,7 @@ only the questions it has no answer to yet. It:
 The report in evals/reports/ gives recall per profile, per fact type and per number of
 compactions the fact went through, alongside time to first token, cache-hit percentage and
 loop rate, and each profile's empty answers (with those the answer retry rescued) and budget
-cuts (with those at a line end), both from the proxy log. It lists every answer with the
+cuts (with those at a line end, or a token or two past it), both from the proxy log. It lists every answer with the
 retrieved snippets the proxy added to its question, the lookups the model made in it (read from
 the admin transcript view), its time to first token and its cached and processed prompt tokens,
 and every miss with its question, correct answer and the answer given. Its header says when the
@@ -609,7 +609,8 @@ def render(settings: Settings, config: Config, results: RunResults, failures: It
         "question; lookups per answer: lookup tool calls in the answer (both means over the profile's answers).",
         "",
         "Budget cuts: planted turns and answers whose thinking the reasoning budget ended (from the proxy "
-        "log), out of all of them, and how many of those were cut at a line end rather than by the engine.",
+        "log), out of all of them, and how many of those were cut at a line end rather than by the engine "
+        "(a line-end cut lands there or a token or two past it).",
         "",
         "| Profile | Planted facts | LongMemEval | Empty answers | Snippets per answer | Lookups per answer "
         "| TTFT median, planted turns (s) | TTFT median, LongMemEval questions (s) "
