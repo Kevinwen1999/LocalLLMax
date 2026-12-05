@@ -13,21 +13,16 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.conftest import BASE_CONFIG, make_proxy
-from tests.conversations import engine_event
+from tests.conftest import LOW_BUDGET_CONFIG, make_proxy
+from tests.conversations import thinking_events
 from tests.fakes import FakeLlamaServer
-from tests.samples import BUDGET_MESSAGE
+from tests.samples import BUDGET_MESSAGE, CUT_AT_A_LINE_END, CUT_BY_THE_ENGINE, numbered_words
 
 MESSAGES: list[dict[str, Any]] = [{"role": "user", "content": "Why is the sky blue?"}]
 
-# A low level of ten tokens: ten words to the fake engine's tokenizer. A budget the output cap
-# shrinks may go below the usual floor, so a small cap can leave it all of ten.
-CONFIG = BASE_CONFIG + "\n[thinking]\nmin_budget_tokens = 1\n\n[thinking.levels]\nlow = 10\n"
-NO_WAIT_CONFIG = CONFIG.replace("min_budget_tokens = 1\n", "min_budget_tokens = 1\nline_end_wait_tokens = 0\n")
-
-
-def numbered_words(start: int, stop: int) -> str:
-    return " ".join(f"w{k}" for k in range(start, stop + 1))
+NO_WAIT_CONFIG = LOW_BUDGET_CONFIG.replace(
+    "min_budget_tokens = 1\n", "min_budget_tokens = 1\nline_end_wait_tokens = 0\n"
+)
 
 
 async def ask(
@@ -35,18 +30,14 @@ async def ask(
     engine: FakeLlamaServer,
     reasoning: str,
     *,
-    config: str = CONFIG,
+    config: str = LOW_BUDGET_CONFIG,
     stream: bool = True,
     **extra: Any,
 ) -> dict[str, Any]:
     """A request at the low level whose reply thinks `reasoning`, streamed a token (a word, to the
     fake engine) per event; the request the engine got."""
     if stream:
-        engine.reply_stream([
-            *(engine_event({"reasoning_content": token}) for token in re.findall(r"\S+\s*", reasoning)),
-            engine_event({"content": "Rayleigh scattering."}),
-            engine_event(finish="stop"),
-        ])
+        engine.reply_stream(thinking_events(reasoning, "Rayleigh scattering."))
     else:
         engine.reply_json({"id": "chatcmpl-whole", "object": "chat.completion", "choices": []})
     async with make_proxy(tmp_path, httpx.ASGITransport(app=engine.app()), config=config) as proxy:
@@ -80,8 +71,7 @@ async def test_with_no_line_end_past_the_budget_the_engine_cuts_the_thinking_at_
     tmp_path: Path, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.INFO, logger="localllmax")
-    # A line ends inside the budget only; 200 tokens past it the engine writes the budget message.
-    sent = await ask(tmp_path, engine, f"{numbered_words(1, 6)}\n{numbered_words(7, 210)}{BUDGET_MESSAGE}")
+    sent = await ask(tmp_path, engine, CUT_BY_THE_ENGINE)
 
     assert sent["reasoning_budget_tokens"] == 10 + 200
     assert engine.control_calls == []
@@ -93,8 +83,7 @@ async def test_thinking_ended_at_a_line_end_is_logged_once_as_cut_there(
     tmp_path: Path, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.INFO, logger="localllmax")
-    # The engine writes the budget message after the line end the proxy ended the thinking at.
-    await ask(tmp_path, engine, f"{numbered_words(1, 12)}\n{BUDGET_MESSAGE}")
+    await ask(tmp_path, engine, CUT_AT_A_LINE_END)
 
     [logged] = [r.getMessage() for r in caplog.records if "thinking budget reached" in r.getMessage()]
     # Right at the line end: nothing got past it.

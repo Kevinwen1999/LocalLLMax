@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from localllmax.governor import BUDGET_REACHED_LOG
-
 # A leading space and no trailing newline, so the forced message tokenizes the same as the
 # re-rendered history and the next turn stays cached (runtime eval, 2026-11-28).
 BUDGET_MESSAGE = (
@@ -13,6 +11,21 @@ BUDGET_MESSAGE = (
 )
 
 LOOPING = ["Let me reconsider the problem again. "] * 15
+
+
+def numbered_words(start: int, stop: int) -> str:
+    """Reasoning of `stop - start + 1` tokens to the fake engine's tokenizer, each word its number."""
+    return " ".join(f"w{k}" for k in range(start, stop + 1))
+
+
+# Reasoning a ten-token budget cuts at a line end: a line ends at twelve tokens, past the budget,
+# and the engine writes the budget message after it once the proxy ends the thinking there.
+CUT_AT_A_LINE_END = f"{numbered_words(1, 12)}\n{BUDGET_MESSAGE}"
+# Reasoning the engine cuts at a ten-token budget: a line ends inside the budget only, and 200
+# tokens past it the engine writes the budget message.
+CUT_BY_THE_ENGINE = f"{numbered_words(1, 6)}\n{numbered_words(7, 210)}{BUDGET_MESSAGE}"
+
+
 # Reasoning in two streamed pieces: five tokens to the fake engine's one-token-per-word tokenizer.
 FIVE_TOKEN_REASONING = ["Light scatters ", "off small molecules."]
 # Long enough (several thousand characters) to fill the loop detector's window, but never repeating.
@@ -33,11 +46,3 @@ ENGINE_OVERFLOW: dict[str, Any] = {
         "n_ctx": 65536,
     }
 }
-
-
-def budget_line(completion: str, cut: str) -> str:
-    """The proxy log's line for a reply the reasoning budget cut, `cut` saying where."""
-    return (
-        f"2026-12-04 10:00:00,000 localllmax.governor INFO {BUDGET_REACHED_LOG} profile=qwen3.8-passthrough "
-        f"completion={completion} level=medium budget_tokens=4096 reasoning_chars=17000 cut={cut}"
-    )
