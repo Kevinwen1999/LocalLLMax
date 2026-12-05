@@ -323,6 +323,12 @@ CI runs the same three checks on every push (`.github/workflows/checks.yml`). To
 before each commit as well, enable the repo's hook once per clone:
 `git config core.hooksPath .githooks`. Reviews apply `CODING_STANDARDS.md`.
 
+To run the tests at another commit (to show a test fails there, say), check it out into a git
+worktree and run pytest inside it with this checkout's venv. pytest puts the worktree's own
+`src/` first on the path, so its tests run its code and not this checkout's, which the editable
+install points at. A commit from before this setting (#78's retro) needs
+`$env:PYTHONPATH = "<worktree>\src;<worktree>"` for the same effect.
+
 ## Runtime eval (real hardware)
 
 With `up` running:

@@ -28,6 +28,9 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Each checkout's tests import its own src/, also in a worktree of another commit: the editable
+# install points `localllmax` at the main checkout's src/ (see evals/at_commit.py, step 2).
+pythonpath = ["src", "."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
