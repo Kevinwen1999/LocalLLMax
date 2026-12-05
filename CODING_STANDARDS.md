@@ -39,6 +39,9 @@ the checks instead: ruff, mypy (strict) and pytest, run by `.githooks/pre-commit
   (`tests/conversations.py`, `tests/compacting.py`, `tests/retrieving.py`, `tests/samples.py`). `tests/test_conventions.py`
   catches one copied between test files.
 - Test names state the behaviour in glossary terms.
+- A test that something survives a shutdown (a killed eval, a stopped `up`) resumes from what
+  was on disk at the moment of the shutdown. Raising an exception isn't the same: `finally`
+  blocks still run, and a shutdown runs none. Example: `shut_down` in `tests/test_evals.py`.
 
 ## Eval write-ups
 
@@ -51,6 +54,9 @@ the checks instead: ruff, mypy (strict) and pytest, run by `.githooks/pre-commit
 ## Keeping things current
 
 - **Renames and behaviour changes** reach every mention: comments, docstrings, log messages,
-  error texts and test names. Stale wording left behind counts as a defect.
+  error texts and test names. Stale wording left behind counts as a defect. To check: for each
+  behaviour the change alters, search the repo for its old wording (the name, the log line, the
+  phrase that describes it). Every hit is updated or stays true as written. Hits in
+  `docs/research/` and `evals/reports/` are records of their day and stay as they are.
 - **Behaviour a user or operator can see** (an endpoint, a config key, a CLI flag, what a
   profile does) is described in the README in the same change.
