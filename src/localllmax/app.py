@@ -294,7 +294,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
         async def end_thinking(completion_id: str | None) -> None:
             """Ask the engine to end the thinking now; tell the thinking governor if it won't."""
             # One control endpoint serves both APIs: it finds the generation by completion id.
-            asked = time.perf_counter()
+            sent_at = time.perf_counter()
             try:
                 control = await client.post(
                     f"{upstream_url}/v1/chat/completions/control",
@@ -319,7 +319,7 @@ def create_app(config: Config, upstream_transport: httpx.AsyncBaseTransport | No
                 )
                 watcher.end_refused()
             else:
-                watcher.end_taken(round((time.perf_counter() - asked) * 1000))
+                watcher.end_taken(round((time.perf_counter() - sent_at) * 1000))
 
         async def relay() -> AsyncIterator[bytes]:
             """A passthrough reply, as the engine streams it."""

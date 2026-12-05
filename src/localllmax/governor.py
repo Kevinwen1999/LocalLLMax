@@ -388,7 +388,8 @@ class ThinkingWatcher:
         if self._reasoning_events < self._prepared.budget_tokens * LINE_END_COUNTING_FROM:
             return False  # far from the budget: counted at a later line end, all at once
         # Decided without waiting on the tokenizer: the engine goes on generating meanwhile, and
-        # the thinking should end right after this line end. The reasoning is counted exactly
+        # the thinking is to end right after this line end (it lands there or a token or two
+        # later, those decoded before the request reaches the engine). The reasoning is counted exactly
         # through the last line end checked, plus about a token per event since.
         if self._counted_tokens + self._uncounted_events >= self._prepared.budget_tokens:
             self._line_end_asked = self._ended_at_line_end = True
@@ -417,7 +418,7 @@ class ThinkingWatcher:
         # The generation now running: across a reply's lookup rounds, the latest round's.
         now = completion_id(payload) or self.completion_id
         if now != self.completion_id:
-            # A new round, watched afresh: past the budget its thinking ends at a line end too.
+            # A new round, watched afresh: past the budget its thinking is ended at a line end too.
             self._line_end_asked = self._ended_at_line_end = False
             self._control_ms = None
             if self._loop_ended:
@@ -437,8 +438,8 @@ class ThinkingWatcher:
             self._budget_reported = True
             # Where the thinking was ended: at the line end the proxy waited for, or by the engine
             # at its own limit (the budget, plus the wait on a stream). A line-end cut lands at the
-            # line end or a few tokens past it, those the engine decoded while the request to end
-            # the thinking was on its way: logged with the request's time.
+            # line end or a token or two past it, decoded before the request to end the thinking
+            # reached the engine: logged with the request's time.
             if not self._ended_at_line_end:
                 self._log_intervention(BUDGET_REACHED_LOG, cut="engine")
                 return

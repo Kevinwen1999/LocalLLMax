@@ -1,5 +1,7 @@
 """Where a streamed reply's thinking ends when its reasoning budget runs out: at the first line end
-once the budget is spent, or, with none within `line_end_wait_tokens`, where the engine cuts it."""
+once the budget is spent (on a real engine, or a token or two past it: the fake engine streams a
+fixed reply, so what gets past is whatever the test puts there), or, with none within
+`line_end_wait_tokens`, where the engine cuts it."""
 
 from __future__ import annotations
 

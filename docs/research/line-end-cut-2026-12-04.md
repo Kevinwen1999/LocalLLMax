@@ -2,10 +2,7 @@
 
 Ticket #72. Since #61, once the reasoning budget is spent, the proxy ends a streamed reply's thinking at the first line end. In #63's benchmark the proxy logged `cut=line_end` for all 10 cuts, yet in 8 of them the budget message started a word or two into the next line (`But Considering…`, `- Cost Considering…`).
 
-**Verdict: the cause is confirmed.** Between the line end and the budget message, the engine decodes 1 or 2 more tokens, 5 cuts out of 5. Two things let them through:
-
-- The token the engine is already decoding when it sends the line-end event. The #61 measurement found this one token in 4 of 4 runs.
-- The tokens it decodes while the proxy's `reasoning_end` call is on its way. That call took 33–34 ms here, about one decode step at this model's ~31 tokens/s.
+**Verdict: the cause is confirmed.** The engine goes on decoding until the proxy's `reasoning_end` call reaches it. Between the line end and the budget message, 1 or 2 more tokens got through, 5 cuts out of 5. The call took 33–34 ms, close to one decode step for this model. How those tokens split between "already under way" and "decoded during the call" is not settled; see *Why one or two*.
 
 As the maintainer decided at triage, nothing changes in how the cut is made. The docs now say a line-end cut lands at the line end or a token or two past it.
 
@@ -25,7 +22,7 @@ As the maintainer decided at triage, nothing changes in how the cut is made. The
 
 ## Figures
 
-| Run | Thinking (tokens / s) | `control_ms` | `past_line_end` | Tokens past the line end |
+| Run | Reply: completion tokens / total s | `control_ms` | `past_line_end` | Tokens past the line end |
 |---|---|---|---|---|
 | 1 | 9,425 / 302 | 34 | `'- '` | 2 (`-`, ` `) |
 | 2 | 14,890 / 483 | 34 | `'Then'` | 1 |
@@ -33,14 +30,22 @@ As the maintainer decided at triage, nothing changes in how the cut is made. The
 | 4 | 9,738 / 311 | 33 | `'- Air'` | 2 (`-`, ` Air`) |
 | 5 | 19,824 / 652 | 33 | `'OR'` | 1 |
 
-All 5 cuts were `cut=line_end`. The "Thinking (tokens / s)" column is the reply's completion tokens over its total time, answer included: about 31 tokens/s, or 32 ms a token. The control call took one such step every time.
+All 5 cuts were `cut=line_end`. The second column is the whole reply's completion tokens (thinking and answer) over its total time, prefill included: about 31 tokens/s, or 32 ms a token. That makes it a rough decode rate, not an exact one. The control call took about one such step every time.
 
-#63's 10 cuts show the same pattern: `But`, `Let`, `- Cost` and `Hmm` before the message in 8 of them, and a line's first character (`"` or `- `) in the other 2. That is 1 or 2 tokens each time, and never zero.
+#63's 10 cuts show the same pattern. They ran at commit `8a708b1`, with the same prompt, profile and level. Five of them used `eval-v2.toml`, and five used `eval-v2-caveat.toml`, whose budget message adds a clause at its end; that doesn't change what comes before it. The raw reports are `evals/reports/benchmark-20261204-130253.md` (current message) and `evals/reports/benchmark-20261204-134044.md` (caveat message). In 8 of the 10 cuts `But`, `Let`, `- Cost` or `Hmm` came before the message. In the other 2 it was a line's first character (`"` or `- `). That is 1 or 2 tokens each time, re-tokenized as above, and never zero.
 
 ## Why one or two
 
-1. When the proxy reads the line-end event, the engine is already decoding the next token. That token always gets through. This is the #61 measurement, recorded in `docs/research/llama-cpp-qwen35-runtime-facts.md`.
-2. The `reasoning_end` call then takes about one decode step to reach the engine and come back. A second token gets through when the engine finishes one inside that window, before it handles the call. The timing explains the 1-or-2 spread. Which one happens depends on where in a decode step the call arrives. The figures don't tell those two cases apart.
+The likely account:
+
+1. When the proxy reads the line-end event, the engine is already decoding the next token. That token gets through. This is the #61 measurement, recorded in `docs/research/llama-cpp-qwen35-runtime-facts.md`: exactly one token, 4 of 4 runs.
+2. The `reasoning_end` call takes about one decode step to reach the engine and come back. A second token gets through if the engine finishes one inside that window.
+
+The figures don't confirm the second step:
+- `control_ms` was the same (33–34 ms) for the 1-token and 2-token cuts.
+- Both 2-token cuts begin a list item, `- ` plus one more token. So the spread may come from how the next line starts, not from the call's timing.
+
+Either way, the cut lands 1 or 2 tokens past the line end. That is what the docs now say.
 
 The budget message still reads as a sentence after one or two tokens, and the governor still finds it, since all 5 were logged as cuts.
 
