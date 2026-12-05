@@ -24,8 +24,7 @@ from evals.recall import (
 from evals.recall_results import AdditionCounts, Answer, ResultsFile, RunPart, RunResults
 from evals.runtime import LogTail, Reply, utf8_console
 from localllmax.config import load_config
-from localllmax.lookup import ANSWER_RETRY_LOG
-from tests.samples import budget_line
+from tests.proxy_logs import logged_answer_retry, logged_budget_cut
 
 CONFIG = load_config(Path("localllmax.toml"))
 # The answer part of one reply, generously; the chat template drops earlier turns' thinking.
@@ -127,6 +126,8 @@ LME_ITEM_2 = {
 
 # Completion ids no two fake replies share, across fakes too.
 COMPLETION_IDS = (f"chatcmpl-{n}" for n in itertools.count())
+# The completion id of the proxy log a FakeProxy writes for each reply, under that reply's id.
+LOGGED_COMPLETION = "chatcmpl-logged"
 
 
 class Killed(BaseException):
@@ -136,18 +137,20 @@ class Killed(BaseException):
 class FakeProxy:
     """The proxy's HTTP API as the eval uses it: streamed chats, background waits, snapshots,
     and transcripts whose question and reply carry snippets and lookups. Every reply streams
-    `answer` (a delta) and ends with `finish`. With `log`, it writes a budget cut by the engine
-    there for every reply. With `killed_at`, the chat of that number (from 1) never returns, and
-    the results file is kept as it stood then (see `shut_down`)."""
+    `answer` (a delta) and ends with `finish`. With `log`, it writes `logged` there for every
+    reply: the proxy's log of a reply whose completion id was LOGGED_COMPLETION, under that
+    reply's id. With `killed_at`, the chat of that number (from 1) never returns, and the results
+    file is kept as it stood then (see `shut_down`)."""
 
     def __init__(
         self, answer: dict[str, str] | None = None, finish: str = "stop", log: Path | None = None,
-        killed_at: int | None = None, results: Path | None = None,
+        logged: str = "", killed_at: int | None = None, results: Path | None = None,
     ) -> None:
         self.chats: list[tuple[str | None, dict[str, object]]] = []
         self.answer = answer or {"content": "Level 3."}
         self.finish = finish
         self.log = log
+        self.logged = logged
         self.killed_at = killed_at
         self.results = results
         self.results_at_kill = b""
@@ -164,7 +167,7 @@ class FakeProxy:
             completion = next(COMPLETION_IDS)
             if self.log:
                 with self.log.open("a", encoding="utf-8") as f:
-                    f.write(budget_line(completion, "engine") + "\n")
+                    f.write(self.logged.replace(LOGGED_COMPLETION, completion))
             events = [
                 {"id": completion, "choices": [{"index": 0, "delta": self.answer, "finish_reason": None}]},
                 {"id": completion, "choices": [{"index": 0, "delta": {}, "finish_reason": self.finish}]},
@@ -229,19 +232,20 @@ def test_an_answer_records_the_snippets_on_its_question_and_the_lookups_in_its_r
     assert answer.added == AdditionCounts(snippets=2, lookups=1)
 
 
-def test_a_run_killed_between_two_answers_resumes_without_asking_the_first_again(tmp_path: Path) -> None:
+async def test_a_run_killed_between_two_answers_resumes_without_asking_the_first_again(tmp_path: Path) -> None:
     log = tmp_path / "proxy.log"
     log.touch()
+    logged = await logged_budget_cut(LOGGED_COMPLETION, "engine")
     path = tmp_path / "results.jsonl"
     # q1: its history in one piece, then the question. Killed at q2's second piece of history.
-    first = FakeProxy(log=log, killed_at=4, results=path)
+    first = FakeProxy(log=log, logged=logged, killed_at=4, results=path)
     with pytest.raises(Killed):
         fake_evaluation(first, ResultsFile.start(path, "run", "abc1234", OPTIONS), log).run(
             longmemeval_items=[LME_ITEM, LME_ITEM_2], longmemeval_profiles=["qwen3.8-managed"]
         )
     shut_down(first, path)
 
-    second = FakeProxy(log=log)
+    second = FakeProxy(log=log, logged=logged)
     fake_evaluation(second, ResultsFile.resume(path, "def5678", OPTIONS), log).run(
         longmemeval_items=[LME_ITEM, LME_ITEM_2], longmemeval_profiles=["qwen3.8-managed"]
     )
@@ -260,22 +264,23 @@ def test_a_run_killed_between_two_answers_resumes_without_asking_the_first_again
     assert "Part 2:" in report and "1 answer, commit `def5678`, resumed after qwen3.8-managed / q1" in report
 
 
-def test_a_planted_conversation_killed_between_two_questions_resumes_with_the_questions_left(
+async def test_a_planted_conversation_killed_between_two_questions_resumes_with_the_questions_left(
     tmp_path: Path,
 ) -> None:
     coding = next(c for c in PLANTED if c.name == "coding")
     log = tmp_path / "proxy.log"
     log.touch()
+    logged = await logged_budget_cut(LOGGED_COMPLETION, "engine")
     path = tmp_path / "results.jsonl"
     # The conversation's turns, then its first question; killed at the second.
-    first = FakeProxy(log=log, killed_at=len(coding.turns) + 2, results=path)
+    first = FakeProxy(log=log, logged=logged, killed_at=len(coding.turns) + 2, results=path)
     with pytest.raises(Killed):
         fake_evaluation(first, ResultsFile.start(path, "run", "abc1234", OPTIONS), log).planted(
             "qwen3.8-managed", coding, filler_tokens=10
         )
     shut_down(first, path)
 
-    second = FakeProxy(log=log)
+    second = FakeProxy(log=log, logged=logged)
     fake_evaluation(second, ResultsFile.resume(path, "abc1234", OPTIONS), log).planted(
         "qwen3.8-managed", coding, filler_tokens=10
     )
@@ -334,15 +339,13 @@ def test_the_recall_report_counts_each_profile_s_empty_answers(results_file: Res
     assert "| qwen3.8-fast | - | - | 0/1 | 2.0 |" in report
 
 
-def test_an_empty_answer_the_answer_retry_rescued_still_counts_as_one(results_file: ResultsFile) -> None:
+async def test_an_empty_answer_the_answer_retry_rescued_still_counts_as_one(results_file: ResultsFile) -> None:
     # The harness got the retry's answer; the proxy log says the reply was an empty answer first.
     fake_evaluation(FakeProxy(), results_file).longmemeval("qwen3.8-managed", LME_ITEM)
     results = results_file.read()
     [answer] = results.answers
-    results.proxy_log = (
-        f"INFO localllmax.lookup {ANSWER_RETRY_LOG} {answer.reply.completion_id} of conversation lme-1: "
-        "continuing it after its thinking"
-    )
+    assert answer.reply.completion_id is not None
+    results.proxy_log = await logged_answer_retry(answer.reply.completion_id)
 
     report = render(SETTINGS, CONFIG, results)
 
@@ -423,14 +426,14 @@ def test_a_resumed_run_s_time_leaves_out_the_time_it_was_stopped() -> None:
     assert "Part 2: 2026-12-04 14:00 to 2026-12-04 19:00, 40 answers" in report
 
 
-def test_the_recall_report_counts_each_profile_s_budget_cuts_and_those_at_a_line_end() -> None:
+async def test_the_recall_report_counts_each_profile_s_budget_cuts_and_those_at_a_line_end() -> None:
     # Two planted turns and one answer: a turn cut at a line end, the answer cut by the engine.
     results = RunResults(
         answers=[Answer("qwen3.8-managed", "planted", "coding", "number", "Q?", "A",
                         Reply(completion_id="a1", content="A"), judge_prompt="", correct=True)],
         turns={"qwen3.8-managed": [[Reply(completion_id="t1"), Reply(completion_id="t2")]]},
-        proxy_log="\n".join([budget_line("t2", "line_end"), budget_line("a1", "engine"),
-                             budget_line("other", "engine")]),
+        proxy_log=await logged_budget_cut("t2", "line_end") + await logged_budget_cut("a1", "engine")
+        + await logged_budget_cut("other", "engine"),
     )
 
     report = render(SETTINGS, CONFIG, results)

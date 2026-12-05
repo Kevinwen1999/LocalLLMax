@@ -36,8 +36,11 @@ the checks instead: ruff, mypy (strict) and pytest, run by `.githooks/pre-commit
 - Tests sit at the HTTP boundary with the fake llama-servers in `tests/fakes.py`. Hardware
   behaviour is checked by the evals.
 - A helper that more than one test file needs lives in the shared module whose subject it fits
-  (`tests/conversations.py`, `tests/compacting.py`, `tests/retrieving.py`, `tests/samples.py`). `tests/test_conventions.py`
-  catches one copied between test files.
+  (`tests/conversations.py`, `tests/compacting.py`, `tests/retrieving.py`, `tests/samples.py`,
+  `tests/proxy_logs.py`). `tests/test_conventions.py` catches one copied between test files.
+- An eval's parser of the proxy log is tested on what the proxy logs for a request through the
+  fake engine (`tests/proxy_logs.py`), never on a line written by hand: a hand-written line goes
+  stale while the tests stay green.
 - Test names state the behaviour in glossary terms.
 - A test that something survives a shutdown (a killed eval, a stopped `up`) resumes from what
   was on disk at the moment of the shutdown. Raising an exception isn't the same: `finally`

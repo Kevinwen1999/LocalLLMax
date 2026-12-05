@@ -26,6 +26,11 @@ upstream = "main"
 upstream_model = "qwen3.8-27b"
 """
 
+# A low level of ten tokens: ten words to the fake engine's tokenizer. A budget the output cap
+# shrinks may go below the usual floor, so a small cap can leave it all of ten.
+LOW_BUDGET_CONFIG = BASE_CONFIG + "\n[thinking]\nmin_budget_tokens = 1\n\n[thinking.levels]\nlow = 10\n"
+
+
 def managed_profiles(settings: str = "") -> str:
     """The managed profiles (thinking at the default level, and thinking off), each with these
     extra settings, and the worker upstream that writes their summaries."""

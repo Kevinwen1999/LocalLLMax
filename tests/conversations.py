@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import httpx
@@ -97,6 +98,17 @@ def engine_event(
     if tokens is not None:
         event["usage"] = tokens
     return event
+
+
+def thinking_events(reasoning: str, answer: str, *, completion_id: str = "chatcmpl-r1") -> list[dict[str, Any]]:
+    """A streamed reply that thinks `reasoning`, a token (a word, to the fake engine) per event,
+    then says `answer`."""
+    return [
+        *(engine_event({"reasoning_content": token}, completion_id=completion_id)
+          for token in re.findall(r"\S+\s*", reasoning)),
+        engine_event({"content": answer}, completion_id=completion_id),
+        engine_event(finish="stop", completion_id=completion_id),
+    ]
 
 
 def events_of(body: bytes) -> list[dict[str, Any]]:

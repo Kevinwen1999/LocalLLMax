@@ -17,6 +17,9 @@ from localllmax.app import create_app
 from localllmax.config import load_config
 from localllmax.launcher import engines_running
 
+# A line of the proxy log, which the evals read by its words (evals/recall.py, evals/runtime.py).
+PROXY_LOG_FORMAT = "%(asctime)s %(name)s %(levelname)s %(message)s"
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="localllmax")
@@ -30,7 +33,7 @@ def main() -> None:
     # and token counts by completion id.
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s %(message)s",
+        format=PROXY_LOG_FORMAT,
         handlers=[logging.StreamHandler(), logging.FileHandler(config.log_file("proxy"), encoding="utf-8")],
     )
     servers = engines_running(config) if args.command == "up" else contextlib.nullcontext()

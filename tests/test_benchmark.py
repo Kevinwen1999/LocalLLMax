@@ -10,7 +10,7 @@ import httpx
 
 from evals.benchmark import BenchmarkSettings, render, replay
 from evals.runtime import Reply
-from tests.samples import budget_line
+from tests.proxy_logs import logged_budget_cut
 
 SETTINGS = BenchmarkSettings(
     config=Path("eval-v2-caveat.toml"),
@@ -22,14 +22,14 @@ SETTINGS = BenchmarkSettings(
 )
 
 
-def test_the_report_tells_each_run_s_budget_cut_from_the_proxy_log() -> None:
+async def test_the_report_tells_each_run_s_budget_cut_from_the_proxy_log() -> None:
     runs = [
         Reply(completion_id="chatcmpl-a", reasoning="Air for retail.\n I answer now.", content="Plan A", ttft_s=0.5,
               total_s=200.0),
         Reply(completion_id="chatcmpl-b", reasoning="Rail.", content="Plan B", ttft_s=0.4, total_s=150.0),
         Reply(completion_id="chatcmpl-c", reasoning="Air?", content="Plan C", ttft_s=0.6, total_s=210.0),
     ]
-    proxy_log = "\n".join([budget_line("chatcmpl-a", "line_end"), budget_line("chatcmpl-c", "engine")])
+    proxy_log = await logged_budget_cut("chatcmpl-a", "line_end") + await logged_budget_cut("chatcmpl-c", "engine")
 
     report = render(SETTINGS, runs, proxy_log)
 
