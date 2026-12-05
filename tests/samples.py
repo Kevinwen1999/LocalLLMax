@@ -18,6 +18,14 @@ def numbered_words(start: int, stop: int) -> str:
     return " ".join(f"w{k}" for k in range(start, stop + 1))
 
 
+# Reasoning a ten-token budget cuts at a line end: a line ends at twelve tokens, past the budget,
+# and the engine writes the budget message after it once the proxy ends the thinking there.
+CUT_AT_A_LINE_END = f"{numbered_words(1, 12)}\n{BUDGET_MESSAGE}"
+# Reasoning the engine cuts at a ten-token budget: a line ends inside the budget only, and 200
+# tokens past it the engine writes the budget message.
+CUT_BY_THE_ENGINE = f"{numbered_words(1, 6)}\n{numbered_words(7, 210)}{BUDGET_MESSAGE}"
+
+
 # Reasoning in two streamed pieces: five tokens to the fake engine's one-token-per-word tokenizer.
 FIVE_TOKEN_REASONING = ["Light scatters ", "off small molecules."]
 # Long enough (several thousand characters) to fill the loop detector's window, but never repeating.

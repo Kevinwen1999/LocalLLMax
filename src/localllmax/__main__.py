@@ -17,7 +17,7 @@ from localllmax.app import create_app
 from localllmax.config import load_config
 from localllmax.launcher import engines_running
 
-# A line of the proxy log, which the evals read by its words (evals/recall.py, evals/runtime.py).
+# A line of the proxy log, which the evals read by its words.
 PROXY_LOG_FORMAT = "%(asctime)s %(name)s %(levelname)s %(message)s"
 
 

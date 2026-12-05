@@ -17,12 +17,12 @@ from localllmax.__main__ import PROXY_LOG_FORMAT
 from tests.conftest import BASE_CONFIG, LOW_BUDGET_CONFIG, MANAGED_CONFIG, make_proxy, upstreams
 from tests.conversations import ASK, SYSTEM, engine_event, send, thinking_events
 from tests.fakes import FakeLlamaServer
-from tests.samples import BUDGET_MESSAGE, LOOPING, numbered_words
+from tests.samples import CUT_AT_A_LINE_END, CUT_BY_THE_ENGINE, LOOPING
 
 MESSAGES = [{"role": "user", "content": "Why is the sky blue?"}]
 
 
-class _LogLines(logging.Handler):
+class _LineCollector(logging.Handler):
     def __init__(self) -> None:
         super().__init__(logging.INFO)
         self.setFormatter(logging.Formatter(PROXY_LOG_FORMAT))
@@ -37,7 +37,7 @@ async def proxy_log(
 ) -> str:
     """What the proxy logs, configured with `config` and backed by `engine`, while it serves
     `request`."""
-    lines = _LogLines()
+    lines = _LineCollector()
     logger = logging.getLogger("localllmax")
     level = logger.level
     logger.addHandler(lines)
@@ -56,11 +56,7 @@ async def proxy_log(
 async def logged_budget_cut(completion_id: str, cut: Literal["line_end", "engine"]) -> str:
     """The proxy log of a streamed reply, `completion_id`, whose thinking the reasoning budget cut:
     at the first line end past it, or by the engine when no line end came within reach."""
-    if cut == "line_end":
-        reasoning = f"{numbered_words(1, 12)}\n{BUDGET_MESSAGE}"
-    else:
-        # A line ends inside the budget only; 200 tokens past it the engine writes the budget message.
-        reasoning = f"{numbered_words(1, 6)}\n{numbered_words(7, 210)}{BUDGET_MESSAGE}"
+    reasoning = CUT_AT_A_LINE_END if cut == "line_end" else CUT_BY_THE_ENGINE
     engine = FakeLlamaServer()
     engine.reply_stream(thinking_events(reasoning, "Rayleigh scattering.", completion_id=completion_id))
     return await proxy_log(LOW_BUDGET_CONFIG, engine, lambda proxy: proxy.post(

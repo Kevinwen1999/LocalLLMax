@@ -15,7 +15,8 @@ async def test_the_evals_read_where_the_reasoning_budget_cut_each_reply_from_the
     assert budget_cuts(log) == {"chatcmpl-a": "line_end", "chatcmpl-b": "engine"}
 
 
-async def test_the_evals_read_which_replies_thinking_the_governor_ended_as_a_loop_from_the_proxy_log() -> None:
+async def test_the_evals_read_which_replies_thinking_the_thinking_governor_ended_as_a_loop_from_the_proxy_log(
+) -> None:
     log = await logged_loop_end("chatcmpl-loop") + await logged_budget_cut("chatcmpl-cut", "engine")
     replies = [Reply(completion_id=c) for c in ("chatcmpl-loop", "chatcmpl-cut", "chatcmpl-none")]
 

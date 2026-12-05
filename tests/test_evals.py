@@ -137,20 +137,20 @@ class Killed(BaseException):
 class FakeProxy:
     """The proxy's HTTP API as the eval uses it: streamed chats, background waits, snapshots,
     and transcripts whose question and reply carry snippets and lookups. Every reply streams
-    `answer` (a delta) and ends with `finish`. With `log`, it writes `logged` there for every
+    `answer` (a delta) and ends with `finish`. With `log`, it writes `reply_log` there for every
     reply: the proxy's log of a reply whose completion id was LOGGED_COMPLETION, under that
     reply's id. With `killed_at`, the chat of that number (from 1) never returns, and the results
     file is kept as it stood then (see `shut_down`)."""
 
     def __init__(
         self, answer: dict[str, str] | None = None, finish: str = "stop", log: Path | None = None,
-        logged: str = "", killed_at: int | None = None, results: Path | None = None,
+        reply_log: str = "", killed_at: int | None = None, results: Path | None = None,
     ) -> None:
         self.chats: list[tuple[str | None, dict[str, object]]] = []
         self.answer = answer or {"content": "Level 3."}
         self.finish = finish
         self.log = log
-        self.logged = logged
+        self.reply_log = reply_log
         self.killed_at = killed_at
         self.results = results
         self.results_at_kill = b""
@@ -167,7 +167,7 @@ class FakeProxy:
             completion = next(COMPLETION_IDS)
             if self.log:
                 with self.log.open("a", encoding="utf-8") as f:
-                    f.write(self.logged.replace(LOGGED_COMPLETION, completion))
+                    f.write(self.reply_log.replace(LOGGED_COMPLETION, completion))
             events = [
                 {"id": completion, "choices": [{"index": 0, "delta": self.answer, "finish_reason": None}]},
                 {"id": completion, "choices": [{"index": 0, "delta": {}, "finish_reason": self.finish}]},
@@ -235,17 +235,17 @@ def test_an_answer_records_the_snippets_on_its_question_and_the_lookups_in_its_r
 async def test_a_run_killed_between_two_answers_resumes_without_asking_the_first_again(tmp_path: Path) -> None:
     log = tmp_path / "proxy.log"
     log.touch()
-    logged = await logged_budget_cut(LOGGED_COMPLETION, "engine")
+    reply_log = await logged_budget_cut(LOGGED_COMPLETION, "engine")
     path = tmp_path / "results.jsonl"
     # q1: its history in one piece, then the question. Killed at q2's second piece of history.
-    first = FakeProxy(log=log, logged=logged, killed_at=4, results=path)
+    first = FakeProxy(log=log, reply_log=reply_log, killed_at=4, results=path)
     with pytest.raises(Killed):
         fake_evaluation(first, ResultsFile.start(path, "run", "abc1234", OPTIONS), log).run(
             longmemeval_items=[LME_ITEM, LME_ITEM_2], longmemeval_profiles=["qwen3.8-managed"]
         )
     shut_down(first, path)
 
-    second = FakeProxy(log=log, logged=logged)
+    second = FakeProxy(log=log, reply_log=reply_log)
     fake_evaluation(second, ResultsFile.resume(path, "def5678", OPTIONS), log).run(
         longmemeval_items=[LME_ITEM, LME_ITEM_2], longmemeval_profiles=["qwen3.8-managed"]
     )
@@ -270,17 +270,17 @@ async def test_a_planted_conversation_killed_between_two_questions_resumes_with_
     coding = next(c for c in PLANTED if c.name == "coding")
     log = tmp_path / "proxy.log"
     log.touch()
-    logged = await logged_budget_cut(LOGGED_COMPLETION, "engine")
+    reply_log = await logged_budget_cut(LOGGED_COMPLETION, "engine")
     path = tmp_path / "results.jsonl"
     # The conversation's turns, then its first question; killed at the second.
-    first = FakeProxy(log=log, logged=logged, killed_at=len(coding.turns) + 2, results=path)
+    first = FakeProxy(log=log, reply_log=reply_log, killed_at=len(coding.turns) + 2, results=path)
     with pytest.raises(Killed):
         fake_evaluation(first, ResultsFile.start(path, "run", "abc1234", OPTIONS), log).planted(
             "qwen3.8-managed", coding, filler_tokens=10
         )
     shut_down(first, path)
 
-    second = FakeProxy(log=log, logged=logged)
+    second = FakeProxy(log=log, reply_log=reply_log)
     fake_evaluation(second, ResultsFile.resume(path, "abc1234", OPTIONS), log).planted(
         "qwen3.8-managed", coding, filler_tokens=10
     )

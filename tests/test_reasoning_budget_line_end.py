@@ -16,7 +16,7 @@ import pytest
 from tests.conftest import LOW_BUDGET_CONFIG, make_proxy
 from tests.conversations import thinking_events
 from tests.fakes import FakeLlamaServer
-from tests.samples import BUDGET_MESSAGE, numbered_words
+from tests.samples import BUDGET_MESSAGE, CUT_AT_A_LINE_END, CUT_BY_THE_ENGINE, numbered_words
 
 MESSAGES: list[dict[str, Any]] = [{"role": "user", "content": "Why is the sky blue?"}]
 
@@ -71,8 +71,7 @@ async def test_with_no_line_end_past_the_budget_the_engine_cuts_the_thinking_at_
     tmp_path: Path, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.INFO, logger="localllmax")
-    # A line ends inside the budget only; 200 tokens past it the engine writes the budget message.
-    sent = await ask(tmp_path, engine, f"{numbered_words(1, 6)}\n{numbered_words(7, 210)}{BUDGET_MESSAGE}")
+    sent = await ask(tmp_path, engine, CUT_BY_THE_ENGINE)
 
     assert sent["reasoning_budget_tokens"] == 10 + 200
     assert engine.control_calls == []
@@ -84,8 +83,7 @@ async def test_thinking_ended_at_a_line_end_is_logged_once_as_cut_there(
     tmp_path: Path, engine: FakeLlamaServer, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.INFO, logger="localllmax")
-    # The engine writes the budget message after the line end the proxy ended the thinking at.
-    await ask(tmp_path, engine, f"{numbered_words(1, 12)}\n{BUDGET_MESSAGE}")
+    await ask(tmp_path, engine, CUT_AT_A_LINE_END)
 
     [logged] = [r.getMessage() for r in caplog.records if "thinking budget reached" in r.getMessage()]
     # Right at the line end: nothing got past it.
