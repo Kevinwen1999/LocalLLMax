@@ -75,7 +75,8 @@ def render(settings: BenchmarkSettings, runs: list[Reply], proxy_log: str) -> st
         "",
         "## Runs",
         "",
-        "Budget cut and loop ended are read from the proxy log, by each reply's completion id.",
+        "Budget cut and loop ended are read from the proxy log, by each reply's completion id. A cut at a "
+        "line end lands there or a token or two past it.",
         "",
         "| Run | TTFT (s) | Total (s) | Thinking (chars) | Answer (chars) | Budget cut | Loop ended |",
         "|---|---|---|---|---|---|---|",

@@ -328,8 +328,10 @@ class RoundLimits:
 class ThinkingWatcher:
     """Watches one reply's reasoning, across its lookup rounds: reports a loop (at most once,
     streams only), reports the first line end once the reasoning budget is spent (streams only,
-    once per round), and logs when the budget ran out and where the thinking was cut. Its
-    completion id is the round now generating, the one to end thinking in."""
+    once per round), and logs when the budget ran out and where the thinking was cut. A cut asked
+    for at a line end lands there or a token or two past it, decoded while the request to end the
+    thinking was on its way (docs/research/line-end-cut-2026-12-04.md). Its completion id is the
+    round now generating, the one to end thinking in."""
 
     def __init__(
         self,

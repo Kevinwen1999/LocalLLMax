@@ -609,7 +609,8 @@ def render(settings: Settings, config: Config, results: RunResults, failures: It
         "question; lookups per answer: lookup tool calls in the answer (both means over the profile's answers).",
         "",
         "Budget cuts: planted turns and answers whose thinking the reasoning budget ended (from the proxy "
-        "log), out of all of them, and how many of those were cut at a line end rather than by the engine.",
+        "log), out of all of them, and how many of those were cut at a line end rather than by the engine "
+        "(a line-end cut lands there or a token or two past it).",
         "",
         "| Profile | Planted facts | LongMemEval | Empty answers | Snippets per answer | Lookups per answer "
         "| TTFT median, planted turns (s) | TTFT median, LongMemEval questions (s) "
