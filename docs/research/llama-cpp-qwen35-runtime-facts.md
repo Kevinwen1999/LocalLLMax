@@ -208,7 +208,7 @@ All confirmed in [tools/server/README.md](https://github.com/ggml-org/llama.cpp/
 
 | Need | Exact name | Notes |
 |---|---|---|
-| Tokenize | `POST /tokenize` `{content, add_special=false, parse_special=true, with_pieces=false}` | [README L696](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/tools/server/README.md#L696-L739) |
+| Tokenize | `POST /tokenize` `{content, add_special=false, parse_special=true, with_pieces=false}` | [README L696](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/tools/server/README.md#L696-L739). Without `up` running: `tools/llama.cpp/b12835/llama-tokenize.exe -m <gguf> -p <text> --no-bos --log-disable` (add `--show-count`), which loads only the vocabulary, in seconds (used for #72). |
 | Detokenize | `POST /detokenize` `{tokens}` | [README L741](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/tools/server/README.md#L741-L745) |
 | Render template | `POST /apply-template` `{messages, …}` returns `{prompt}` | Same parsing as chat, no inference ([README L747](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/tools/server/README.md#L747-L757)). Accepts `chat_template_kwargs` (same parser). |
 | Raw completion | `POST /completion` (not OAI) and `POST /v1/completions` (OAI) | `prompt` may be a string, token array or mixed. Has `stream`, `cache_prompt` (default true), `n_probs`, `post_sampling_probs`, `return_tokens`, `id_slot`, `n_predict`, `return_progress` ([README L502-L694](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/tools/server/README.md#L502-L694)). |
