@@ -25,10 +25,9 @@ from pathlib import Path
 
 import httpx
 
-from evals.recall import budget_cuts, current_commit, logged_replies
+from evals.recall import budget_cuts, current_commit, loop_ends
 from evals.runtime import LogTail, Reply, read_reply, stream_events, utf8_console
 from localllmax.config import load_config
-from localllmax.governor import LOOP_ENDED_LOG
 
 DEFAULT_PROMPT = Path("evals/prompts/hydropulse-launch.md")
 DEFAULT_PROFILE = "qwen3.8-passthrough"
@@ -63,7 +62,7 @@ def replay(client: httpx.Client, proxy: str, prompt: str, profile: str, effort: 
 
 def render(settings: BenchmarkSettings, runs: list[Reply], proxy_log: str) -> str:
     cuts = {completion: CUT_WORDS.get(cut, "yes") for completion, cut in budget_cuts(proxy_log).items()}
-    loops = logged_replies(proxy_log, LOOP_ENDED_LOG, "completion=")
+    loops = loop_ends(proxy_log)
     out = [
         f"# Benchmark {datetime.now():%Y-%m-%d %H:%M}",
         "",
